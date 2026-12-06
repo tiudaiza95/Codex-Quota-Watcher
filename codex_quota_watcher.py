@@ -1,0 +1,2895 @@
+"""Codex Desktop auto quota-watcher and resume runner for Windows."""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+from ctypes import wintypes
+from dataclasses import dataclass
+import datetime
+import difflib
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import sys
+import threading
+import time
+from typing import Any, Callable
+import unicodedata
+import urllib.error
+import urllib.request
+
+import mss
+import numpy as np
+import psutil
+import pyautogui
+import pyperclip
+
+if sys.stdout is not None and hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if sys.stderr is not None and hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
+pyautogui.FAILSAFE = False
+pyautogui.PAUSE = 0.15
+
+BASE_DIR = Path(__file__).resolve().parent
+DEFAULT_CONFIG_PATH = BASE_DIR / "config.json"
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "mode": "ocr",
+    "backend": "ocr",
+    "target_app": "Codex",
+    "custom_window_title": "",
+    "target_chat_name": "",
+    "ocr_sidebar_width_ratio": 0.28,
+    "poll_interval_seconds": 15,
+    "buffer_seconds": 90,
+    "retry_unlock_interval_seconds": 30,
+    "max_unlock_wait_minutes": 45,
+    "verify_wait_seconds": 9,
+    "max_retries": 10,
+    "post_action_cooldown_seconds": 15,
+    "stale_banner_ignore_minutes": 15,
+    "fallback_wait_minutes": 5,
+    "ocr_banner_zone_ratio": 0.48,
+    "ocr_input_zone_ratio": 0.22,
+    "ocr_chat_zone_top_ratio": 0.25,
+    "ocr_banner_only_for_quota": True,
+    "ocr_scan_bottom_ratio": 0.55,
+    "uia_min_text_chars": 50,
+    "ocr_use_printwindow": True,
+    "minimize_to_tray": True,
+    "prevent_sleep": True,
+    "allow_display_off_while_waiting": True,
+    "keep_display_on": False,
+    "wake_display_before_reset_seconds": 30,
+    "wake_display_settle_seconds": 2.0,
+    "auto_open_codex_on_startup": True,
+    "codex_exe_path": "",
+    "codex_launch_wait_timeout_seconds": 25,
+    "enable_notifications": True,
+    "enable_sound": True,
+    "auto_minimize_before_ocr": True,
+    "cdp_url": "http://127.0.0.1:9222",
+    "process_names": ["ChatGPT.exe", "Codex.exe"],
+    "window_title_keywords": ["Codex", "ChatGPT"],
+    "retry_button_labels": [
+        "Thử lại",
+        "Tiếp tục",
+        "Retry",
+        "Continue",
+        "Try again",
+        "Thử lại ngay",
+    ],
+    "input_placeholders": [
+        "Làm việc với Codex",
+        "Work with Codex",
+        "Ask Codex",
+        "Ask anything",
+        "Message",
+    ],
+    "resume_prompt": "Tiếp tục hoàn thành phần việc đang dang dở ở bước trước.",
+    "lock_indicator_keywords": [
+        "đặt lại mức sử dụng",
+        "dat lai muc su dung",
+        "reset usage",
+        "hết lượt sử dụng",
+        "het ludt su dung",
+        "hạn mức của bạn",
+        "giới hạn mức sử dụng",
+        "usage limit",
+        "rate limit",
+        "upgrade to continue",
+    ],
+    "quota_keywords": [
+        "hạn mức của bạn",
+        "hạn mức sử dụng",
+        "được đặt lại vào",
+        "sẽ được đặt lại vào",
+        "đặt lại vào lúc",
+        "đạt giới hạn sử dụng",
+        "đạt đến giới hạn sử dụng",
+        "hết lượt sử dụng",
+        "hết lượt sử dụng codex",
+        "het ludt su dung",
+        "giới hạn sử dụng",
+        "hết giới hạn sử dụng",
+        "đặt lại vào",
+        "đặt lại lúc",
+        "thử lại vào",
+        "thử lại lúc",
+        "usage limit",
+        "rate limit",
+        "try again at",
+        "resets at",
+        "hit your limit",
+        "reached your limit",
+    ],
+    "ocr_fallback_input_rel_x": 0.55,
+    "ocr_fallback_input_offset_from_bottom": 90,
+    "history_file": "history.json",
+    "log_file": "watcher.log",
+}
+
+
+def get_configured_mode(config: dict[str, Any], forced: str | None = None) -> str:
+    """Resolve active mode from CLI override or config.json ('mode' / 'backend')."""
+    return str(forced or config.get("mode") or config.get("backend") or "ocr").lower()
+
+EXCLUDED_TERMINAL_PROCESSES = {
+    "cmd.exe",
+    "conhost.exe",
+    "powershell.exe",
+    "pwsh.exe",
+    "windowsterminal.exe",
+    "python.exe",
+    "pythonw.exe",
+    "code.exe",
+    "antigravity.exe",
+}
+
+ES_CONTINUOUS = 0x80000000
+ES_SYSTEM_REQUIRED = 0x00000001
+ES_DISPLAY_REQUIRED = 0x00000002
+SW_RESTORE = 9
+HWND_TOPMOST = -1
+HWND_NOTOPMOST = -2
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+UOI_NAME = 2
+
+user32 = ctypes.windll.user32
+kernel32 = ctypes.windll.kernel32
+
+
+class RECT(ctypes.Structure):
+    _fields_ = [
+        ("left", ctypes.c_long),
+        ("top", ctypes.c_long),
+        ("right", ctypes.c_long),
+        ("bottom", ctypes.c_long),
+    ]
+
+
+@dataclass
+class WindowInfo:
+    hwnd: int
+    pid: int
+    process_name: str
+    exe_path: str
+    title: str
+    class_name: str
+    rect: tuple[int, int, int, int]
+    is_minimized: bool
+
+
+@dataclass
+class QuotaNotice:
+    matched_keyword: str
+    raw_time_str: str | None
+    hour: int | None
+    minute: int | None
+    snippet: str
+    match_pos: int
+
+
+@dataclass
+class OCRBox:
+    text: str
+    norm_text: str
+    compact_text: str
+    score: float
+    cx_screen: int
+    cy_screen: int
+    top_screen: int
+
+
+@dataclass
+class ZoneSnapshot:
+    banner_text: str
+    banner_boxes: list[OCRBox]
+    input_text: str
+    input_boxes: list[OCRBox]
+    chat_text: str
+    chat_boxes: list[OCRBox]
+    chat_thumb: np.ndarray
+    capture_source: str = ""
+    window_rect: tuple[int, int, int, int] = (0, 0, 0, 0)
+
+
+@dataclass
+class VerifyResult:
+    verified: bool
+    input_cleared: bool
+    no_new_quota: bool
+    chat_changed: bool
+    detail: str
+    lock_reason: str = ""
+
+
+def init_dpi_awareness() -> None:
+    """Enable per-monitor DPI awareness so UIA/MSS/PyAutoGUI coordinates align."""
+    try:
+        user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+        return
+    except Exception:
+        pass
+    try:
+        user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+
+def load_config(path: Path) -> dict[str, Any]:
+    """Load config.json merged on top of defaults."""
+    cfg = dict(DEFAULT_CONFIG)
+    if path.exists():
+        with path.open("r", encoding="utf-8") as f:
+            user_cfg = json.load(f)
+        cfg.update(user_cfg)
+    return cfg
+
+
+def setup_logging(log_file: str | None) -> logging.Logger:
+    """Configure console + UTF-8 file logging."""
+    logger = logging.getLogger("codex_quota_watcher")
+    logger.setLevel(logging.INFO)
+    logger.handlers.clear()
+
+    fmt = logging.Formatter("[%(asctime)s] %(levelname)s: %(message)s", "%Y-%m-%d %H:%M:%S")
+
+    if sys.stdout is not None:
+        sh = logging.StreamHandler(sys.stdout)
+        sh.setFormatter(fmt)
+        logger.addHandler(sh)
+
+    if log_file:
+        log_path = Path(log_file)
+        if not log_path.is_absolute():
+            log_path = BASE_DIR / log_path
+        fh = logging.FileHandler(log_path, encoding="utf-8")
+        fh.setFormatter(fmt)
+        logger.addHandler(fh)
+
+    return logger
+
+
+def normalize_text(text: str) -> str:
+    """Strip Vietnamese diacritics, map đ->d, lowercase, and collapse spaces."""
+    if not text:
+        return ""
+    text = text.replace("đ", "d").replace("Đ", "d")
+    nfd = unicodedata.normalize("NFD", text)
+    stripped = "".join(ch for ch in nfd if unicodedata.category(ch) != "Mn")
+    lowered = stripped.lower()
+    return re.sub(r"\s+", " ", lowered).strip()
+
+
+def compact_text(text: str) -> str:
+    """Normalize text and remove all whitespace (handles OCR space-dropping)."""
+    return re.sub(r"\s+", "", normalize_text(text))
+
+
+TIME_ANCHORED_RE = re.compile(
+    r"(?:dat\s*lai|thu[r]?\s*lai|reset[s]?|try\s*again|available(?:\s*again)?|tiep\s*tuc)"
+    r"\s*(?:vao|luc|sau|at|by|around)?\s*(?:luc\s*)?"
+    r"(\d{1,2})\s*[:h.]\s*(\d{2})\s*(am|pm|sa|ch)?(?=\D|$)"
+)
+TIME_GENERAL_RE = re.compile(r"(?<!\d)(\d{1,2})\s*[:h.]\s*(\d{2})\s*(am|pm|sa|ch)?(?=\D|$)")
+
+
+def _parse_hour_minute(hour_str: str, min_str: str, meridiem: str | None) -> tuple[int, int] | None:
+    hour = int(hour_str)
+    minute = int(min_str)
+    if not (0 <= minute <= 59):
+        return None
+    if meridiem:
+        m = meridiem.lower()
+        if not (1 <= hour <= 12):
+            return None
+        if m in ("am", "sa"):
+            hour = 0 if hour == 12 else hour
+        elif m in ("pm", "ch"):
+            hour = 12 if hour == 12 else hour + 12
+    elif not (0 <= hour <= 23):
+        return None
+    return hour, minute
+
+
+def _extract_time_near(haystack: str, start: int, end: int) -> tuple[str | None, int | None, int | None]:
+    ctx_start = max(0, start - 60)
+    ctx_end = min(len(haystack), end + 180)
+    window = haystack[ctx_start:ctx_end]
+
+    for pattern in (TIME_ANCHORED_RE, TIME_GENERAL_RE):
+        for match in pattern.finditer(window):
+            parsed = _parse_hour_minute(match.group(1), match.group(2), match.group(3))
+            if parsed is not None:
+                return match.group(0).strip(), parsed[0], parsed[1]
+    return None, None, None
+
+
+def _collect_keyword_notices(
+    haystack: str,
+    keywords: list[str],
+    resume_prompt_form: str,
+    use_compact: bool,
+) -> list[QuotaNotice]:
+    if not haystack:
+        return []
+    last_prompt_pos = haystack.rfind(resume_prompt_form) if resume_prompt_form else -1
+    matches: list[tuple[int, int, str]] = []
+    for kw in keywords:
+        kw_form = compact_text(kw) if use_compact else normalize_text(kw)
+        if not kw_form or (use_compact and len(kw_form) < 7):
+            continue
+        for m in re.finditer(re.escape(kw_form), haystack):
+            matches.append((m.start(), m.end(), kw))
+    if not matches:
+        return []
+
+    matches.sort(key=lambda item: (item[0], item[1]))
+    if last_prompt_pos >= 0:
+        matches = [m for m in matches if m[0] > last_prompt_pos]
+        if not matches:
+            return []
+
+    out: list[QuotaNotice] = []
+    for start, end, raw_kw in matches:
+        raw_time, hour, minute = _extract_time_near(haystack, start, end)
+        snippet = haystack[max(0, start - 30) : min(len(haystack), end + 100)].strip()
+        out.append(
+            QuotaNotice(
+                matched_keyword=raw_kw,
+                raw_time_str=raw_time,
+                hour=hour,
+                minute=minute,
+                snippet=snippet,
+                match_pos=start,
+            )
+        )
+    return out
+
+
+def parse_quota_notice(
+    text: str,
+    config: dict[str, Any],
+    resume_prompt: str | None = None,
+) -> QuotaNotice | None:
+    """Detect the most recent quota-limit message and parse its reset HH:MM."""
+    norm = normalize_text(text)
+    if not norm:
+        return None
+    compact = compact_text(text)
+    keywords = config.get("quota_keywords") or DEFAULT_CONFIG["quota_keywords"]
+    norm_prompt = normalize_text(resume_prompt) if resume_prompt else ""
+    compact_prompt = compact_text(resume_prompt) if resume_prompt else ""
+
+    notices = _collect_keyword_notices(norm, keywords, norm_prompt, use_compact=False)
+    compact_notices = _collect_keyword_notices(compact, keywords, compact_prompt, use_compact=True)
+    all_notices = notices + compact_notices
+    if not all_notices:
+        return None
+
+    timed = [n for n in all_notices if n.hour is not None and n.minute is not None]
+    if timed:
+        return timed[-1]
+    return all_notices[-1]
+
+
+def compute_wake_time(
+    hour: int,
+    minute: int,
+    now: datetime.datetime,
+    buffer_seconds: int = 90,
+) -> tuple[datetime.datetime, datetime.datetime]:
+    """Compute reset time (rolling over to tomorrow if HH:MM < current HH:MM) + buffer."""
+    reset_dt = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if (hour, minute) < (now.hour, now.minute):
+        reset_dt += datetime.timedelta(days=1)
+    wake_dt = reset_dt + datetime.timedelta(seconds=buffer_seconds)
+    return reset_dt, wake_dt
+
+
+class KeepAwake:
+    """Prevent Windows system sleep and optionally wake/release display via SetThreadExecutionState."""
+
+    def __init__(self) -> None:
+        self.active = False
+        self.display_held = False
+
+    def enable(self, keep_display: bool = True) -> int:
+        flags = ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+        if keep_display:
+            flags |= ES_DISPLAY_REQUIRED
+        res = int(kernel32.SetThreadExecutionState(flags))
+        self.active = res != 0
+        self.display_held = bool(keep_display and self.active)
+        return res
+
+    def pulse_display_on(self, keep_system: bool = True) -> int:
+        """Wake monitor with ES_DISPLAY_REQUIRED + harmless VK_F15 + 1px relative mouse nudge."""
+        flags = ES_CONTINUOUS | ES_DISPLAY_REQUIRED
+        if keep_system:
+            flags |= ES_SYSTEM_REQUIRED
+        res = int(kernel32.SetThreadExecutionState(flags))
+        try:
+            kernel32.SetThreadExecutionState(ES_DISPLAY_REQUIRED)
+            # Harmless F15 key tap + 1px relative mouse nudge back-and-forth to wake monitor
+            user32.keybd_event(0x7E, 0, 0, 0)
+            user32.keybd_event(0x7E, 0, 2, 0)
+            user32.mouse_event(0x0001, 1, 0, 0, 0)
+            user32.mouse_event(0x0001, -1, 0, 0, 0)
+        except Exception:
+            pass
+        self.active = res != 0
+        self.display_held = res != 0
+        return res
+
+    def release_display_hold(self, keep_system: bool = True) -> int:
+        """Release ES_DISPLAY_REQUIRED so monitor can sleep while system stays awake if keep_system=True."""
+        self.display_held = False
+        if keep_system:
+            flags = ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+            res = int(kernel32.SetThreadExecutionState(flags))
+            self.active = res != 0
+            return res
+        return self.disable()
+
+    def disable(self) -> int:
+        res = int(kernel32.SetThreadExecutionState(ES_CONTINUOUS))
+        self.active = False
+        self.display_held = False
+        return res
+
+
+def discover_codex_executable(config: dict[str, Any]) -> str | None:
+    """Find Codex (or target app) executable/shortcut from config override or standard Windows paths."""
+    override = str(config.get("codex_exe_path") or "").strip()
+    if override and Path(override).exists():
+        return override
+
+    target_app = str(config.get("target_app") or "Codex").strip().lower()
+    local_app = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local")))
+    desktop_dir = Path.home() / "Desktop"
+
+    if target_app == "antigravity":
+        candidates = [
+            desktop_dir / "Antigravity.lnk",
+            local_app / "Programs" / "Antigravity" / "Antigravity.exe",
+        ]
+        for cand in candidates:
+            if cand.exists():
+                return str(cand)
+        return None
+
+    if target_app in ("tùy chỉnh", "tuy chinh", "custom"):
+        return None
+
+    # Codex Desktop candidates
+    candidates = [
+        local_app / "Microsoft" / "WindowsApps" / "chatgpt-desktop.exe",
+        desktop_dir / "ChatGPT.lnk",
+    ]
+    winapps_root = Path(r"C:\Program Files\WindowsApps")
+    if winapps_root.exists():
+        try:
+            for pkg_dir in sorted(winapps_root.glob("OpenAI.Codex_*"), reverse=True):
+                exe = pkg_dir / "app" / "ChatGPT.exe"
+                candidates.append(exe)
+        except Exception:
+            pass
+
+    for cand in candidates:
+        try:
+            if cand.exists():
+                return str(cand)
+        except Exception:
+            continue
+    return None
+
+
+def launch_executable(exe_path: str) -> None:
+    """Launch target Windows executable or .lnk shortcut cleanly without a console window."""
+    os.startfile(exe_path)
+
+
+def get_current_desktop_name() -> str:
+    """Read-only diagnostic helper returning the current thread's Windows desktop name."""
+    try:
+        hdesk = user32.GetThreadDesktop(kernel32.GetCurrentThreadId())
+        if not hdesk:
+            return "<unknown>"
+        buf = ctypes.create_unicode_buffer(256)
+        needed = wintypes.DWORD()
+        ok = user32.GetUserObjectInformationW(
+            hdesk, UOI_NAME, buf, ctypes.sizeof(buf), ctypes.byref(needed)
+        )
+        return buf.value if ok else "<unknown>"
+    except Exception:
+        return "<unknown>"
+
+
+def find_codex_processes(process_names: list[str]) -> list[dict[str, Any]]:
+    """Return running Codex Desktop process entries."""
+    target_names = {n.lower() for n in process_names}
+    results: list[dict[str, Any]] = []
+    for proc in psutil.process_iter(["pid", "name", "exe", "cmdline"]):
+        try:
+            name = (proc.info.get("name") or "").lower()
+            exe = proc.info.get("exe") or ""
+            if name in target_names or "openai.codex" in exe.lower():
+                cmdline = " ".join(proc.info.get("cmdline") or [])
+                if "--type=" not in cmdline:
+                    results.append(
+                        {
+                            "pid": proc.info["pid"],
+                            "name": proc.info.get("name") or "",
+                            "exe": exe,
+                            "cmdline": cmdline,
+                        }
+                    )
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+    return results
+
+
+def resolve_target_config(config: dict[str, Any]) -> tuple[list[str], list[str], list[str], str]:
+    """Return (process_names, title_keywords, input_placeholders, custom_filter) for target_app."""
+    app = str(config.get("target_app") or "Codex").strip().lower()
+    if app == "antigravity":
+        return (
+            ["Antigravity.exe"],
+            ["Antigravity"],
+            ["Ask anything", "Message", "Chat", "Nhập tin nhắn"],
+            "",
+        )
+    if app in ("tùy chỉnh", "tuy chinh", "custom"):
+        custom = str(config.get("custom_window_title") or "").strip()
+        return (
+            [],
+            [custom] if custom else [],
+            list(config.get("input_placeholders") or DEFAULT_CONFIG["input_placeholders"]),
+            custom.lower(),
+        )
+    return (
+        list(config.get("process_names") or DEFAULT_CONFIG["process_names"]),
+        list(config.get("window_title_keywords") or DEFAULT_CONFIG["window_title_keywords"]),
+        list(config.get("input_placeholders") or DEFAULT_CONFIG["input_placeholders"]),
+        "",
+    )
+
+
+def find_codex_window(config: dict[str, Any]) -> WindowInfo | None:
+    """Locate the target Desktop window (Codex, Antigravity, or Custom) on the current desktop."""
+    own_pid = os.getpid()
+    raw_proc_names, raw_title_kws, _, custom_filter = resolve_target_config(config)
+    proc_names = {n.lower() for n in raw_proc_names}
+    title_kws = [kw.lower() for kw in raw_title_kws if kw]
+    target_app = str(config.get("target_app") or "Codex").strip().lower()
+    candidates: list[tuple[int, WindowInfo]] = []
+
+    EnumProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def enum_cb(hwnd: int, _lparam: int) -> bool:
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        pid_val = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_val))
+        pid = int(pid_val.value)
+        if pid == own_pid:
+            return True
+
+        try:
+            proc = psutil.Process(pid)
+            pname = proc.name()
+            exe_path = proc.exe()
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            return True
+
+        pname_lower = pname.lower()
+        if pname_lower in EXCLUDED_TERMINAL_PROCESSES and not (
+            target_app == "antigravity" and pname_lower == "antigravity.exe"
+        ):
+            return True
+
+        tlen = user32.GetWindowTextLengthW(hwnd)
+        title_buf = ctypes.create_unicode_buffer(tlen + 1)
+        if tlen > 0:
+            user32.GetWindowTextW(hwnd, title_buf, tlen + 1)
+        title = title_buf.value.strip()
+
+        cls_buf = ctypes.create_unicode_buffer(256)
+        user32.GetClassNameW(hwnd, cls_buf, 256)
+        cls_name = cls_buf.value
+
+        rect = RECT()
+        user32.GetWindowRect(hwnd, ctypes.byref(rect))
+        width = rect.right - rect.left
+        height = rect.bottom - rect.top
+        is_min = bool(user32.IsIconic(hwnd))
+        if not is_min and (width < 200 or height < 200):
+            return True
+
+        score = 0
+        exe_lower = exe_path.lower()
+        title_lower = title.lower()
+        if target_app in ("tùy chỉnh", "tuy chinh", "custom"):
+            if not custom_filter:
+                return True
+            if custom_filter in title_lower or custom_filter in pname_lower:
+                score += 90
+            else:
+                return True
+        elif target_app == "antigravity":
+            if pname_lower in proc_names or "antigravity" in title_lower:
+                score += 95
+            else:
+                return True
+        else:
+            if "openai.codex" in exe_lower and pname_lower in proc_names:
+                score += 100
+            elif pname_lower in proc_names and any(kw in title_lower for kw in title_kws):
+                score += 70
+            elif "codex" in title_lower:
+                score += 40
+            else:
+                return True
+
+        if "codex" in title_lower or title_lower == "chatgpt":
+            score += 20
+        if not is_min:
+            score += 5
+
+        candidates.append(
+            (
+                score,
+                WindowInfo(
+                    hwnd=hwnd,
+                    pid=pid,
+                    process_name=pname,
+                    exe_path=exe_path,
+                    title=title,
+                    class_name=cls_name,
+                    rect=(rect.left, rect.top, rect.right, rect.bottom),
+                    is_minimized=is_min,
+                ),
+            )
+        )
+        return True
+
+    user32.EnumWindows(EnumProc(enum_cb), 0)
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates[0][1]
+
+
+find_target_window = find_codex_window
+
+
+def activate_window(hwnd: int) -> bool:
+    """Restore and bring target window to foreground."""
+    if not hwnd or not user32.IsWindow(hwnd):
+        return False
+    if user32.IsIconic(hwnd):
+        user32.ShowWindow(hwnd, SW_RESTORE)
+        time.sleep(0.2)
+    user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE)
+    time.sleep(0.05)
+    user32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE)
+    user32.keybd_event(0x12, 0, 0, 0)
+    user32.SetForegroundWindow(hwnd)
+    user32.BringWindowToTop(hwnd)
+    user32.keybd_event(0x12, 0, 2, 0)
+    time.sleep(0.45)
+    return True
+
+
+def paste_and_submit(prompt: str) -> None:
+    """Paste UTF-8 text into focused input using clipboard (preserving old clipboard) and press Enter."""
+    prev_clip: str | None = None
+    try:
+        prev_clip = pyperclip.paste()
+    except Exception:
+        prev_clip = None
+
+    try:
+        pyperclip.copy(prompt)
+        time.sleep(0.08)
+        pyautogui.hotkey("ctrl", "a")
+        time.sleep(0.08)
+        pyautogui.hotkey("ctrl", "v")
+        time.sleep(0.25)
+        pyautogui.press("enter")
+        time.sleep(0.35)
+    finally:
+        if prev_clip is not None:
+            try:
+                pyperclip.copy(prev_clip)
+            except Exception:
+                pass
+
+
+def _is_label_match(norm_candidate: str, norm_labels: list[str]) -> bool:
+    if not norm_candidate or len(norm_candidate) > 40:
+        return False
+    cand_c = re.sub(r"\s+", "", norm_candidate)
+    if cand_c in ("datlaimucsudung", "resetusage"):
+        return False
+    for lbl in norm_labels:
+        if norm_candidate == lbl or norm_candidate.startswith(lbl + " "):
+            return True
+        lbl_c = re.sub(r"\s+", "", lbl)
+        if cand_c == lbl_c:
+            return True
+        if (
+            len(lbl_c) >= 5
+            and len(cand_c) <= 18
+            and abs(len(cand_c) - len(lbl_c)) <= 2
+            and difflib.SequenceMatcher(None, cand_c, lbl_c).ratio() >= 0.75
+        ):
+            return True
+    return False
+
+
+def match_chat_name_score(box: OCRBox, target_chat_name: str) -> float:
+    """Return similarity score [0..1] between an OCRBox and target_chat_name."""
+    norm_t = normalize_text(target_chat_name)
+    comp_t = compact_text(target_chat_name)
+    if not norm_t or not box.norm_text:
+        return 0.0
+    if norm_t in box.norm_text:
+        return 1.0
+    # Truncated sidebar title (e.g., "Lam Game Tien...")
+    clean_box_n = box.norm_text.rstrip(".… ").strip()
+    if len(clean_box_n) >= 6 and clean_box_n in norm_t:
+        return 0.96
+    clean_box_c = re.sub(r"[^a-z0-9]", "", box.compact_text)
+    clean_t_c = re.sub(r"[^a-z0-9]", "", comp_t)
+    if clean_t_c and clean_t_c in clean_box_c:
+        return 0.95
+    if len(clean_box_c) >= 6 and clean_box_c in clean_t_c:
+        return 0.93
+
+    t_tokens = [tok for tok in norm_t.split() if len(tok) >= 2]
+    b_tokens = [tok for tok in clean_box_n.split() if len(tok) >= 2]
+    token_ratio = 0.0
+    if t_tokens and b_tokens:
+        overlap = sum(1 for tok in t_tokens if any(tok in bt or bt in tok for bt in b_tokens))
+        token_ratio = overlap / len(t_tokens)
+
+    seq_ratio = difflib.SequenceMatcher(None, clean_box_c, clean_t_c).ratio() if (clean_box_c and clean_t_c) else 0.0
+    best = max(token_ratio, seq_ratio)
+    return best if best >= 0.72 else 0.0
+
+
+def is_quota_locked(banner_text: str, config: dict[str, Any]) -> tuple[bool, str]:
+    """Check if the lower floating-banner zone currently shows an active quota lock or reset card."""
+    if not banner_text:
+        return False, ""
+    notice = parse_quota_notice(banner_text, config, resume_prompt=None)
+    if notice:
+        return True, f"{notice.matched_keyword} ({notice.raw_time_str or 'chưa rõ giờ'})"
+
+    norm = normalize_text(banner_text)
+    comp = compact_text(banner_text)
+    lock_kws = config.get("lock_indicator_keywords") or DEFAULT_CONFIG["lock_indicator_keywords"]
+    for kw in lock_kws:
+        nk = normalize_text(kw)
+        ck = compact_text(kw)
+        if nk and nk in norm:
+            return True, kw
+        if ck and len(ck) >= 7 and ck in comp:
+            return True, kw
+    return False, ""
+
+
+def is_prompt_still_in_input(input_text: str, prompt: str, placeholders: list[str]) -> bool:
+    """Return True if the input box still contains the pasted prompt rather than placeholder/empty."""
+    if not input_text or not input_text.strip():
+        return False
+    norm_in = normalize_text(input_text)
+    comp_in = compact_text(input_text)
+    norm_prompt = normalize_text(prompt)
+    comp_prompt = compact_text(prompt)
+
+    tokens = [t for t in norm_prompt.split() if len(t) >= 2]
+    matched_tokens = sum(1 for t in tokens if t in norm_in)
+    has_prompt_words = (len(tokens) >= 3 and matched_tokens >= max(3, int(len(tokens) * 0.4))) or (
+        len(comp_prompt) >= 10 and comp_prompt[:12] in comp_in
+    )
+    if has_prompt_words:
+        return True
+
+    for ph in placeholders:
+        nph = normalize_text(ph)
+        cph = compact_text(ph)
+        if nph and nph in norm_in:
+            return False
+        if cph and len(cph) >= 6 and (cph in comp_in or difflib.SequenceMatcher(None, comp_in, cph).ratio() >= 0.78):
+            return False
+    return False
+
+
+def evaluate_send_verification(
+    pre: ZoneSnapshot,
+    post: ZoneSnapshot,
+    prompt: str,
+    config: dict[str, Any],
+) -> VerifyResult:
+    """Verify Step C: input cleared + no new quota banner + visible chat/processing change."""
+    _, _, placeholders, _ = resolve_target_config(config)
+    input_cleared = not is_prompt_still_in_input(post.input_text, prompt, placeholders)
+    locked, lock_reason = is_quota_locked(post.banner_text, config)
+    no_new_quota = not locked
+
+    pre_chat_n = normalize_text(pre.chat_text)
+    post_chat_n = normalize_text(post.chat_text)
+    prompt_tokens = [t for t in normalize_text(prompt).split() if len(t) >= 3]
+    prompt_in_chat = len(prompt_tokens) >= 3 and sum(1 for t in prompt_tokens if t in post_chat_n) >= max(
+        3, int(len(prompt_tokens) * 0.45)
+    )
+    processing_markers = ("dang suy nghi", "thinking", "generating", "dung lai", "stop", "dang xu ly")
+    processing_started = any(m in post_chat_n and m not in pre_chat_n for m in processing_markers)
+    text_diff = (
+        bool(post_chat_n)
+        and difflib.SequenceMatcher(None, pre_chat_n, post_chat_n).ratio() < 0.95
+    )
+
+    thumb_diff = 0.0
+    if pre.chat_thumb.size > 0 and pre.chat_thumb.shape == post.chat_thumb.shape:
+        thumb_diff = float(np.mean(np.abs(post.chat_thumb.astype(np.float32) - pre.chat_thumb.astype(np.float32))))
+
+    chat_changed = prompt_in_chat or processing_started or text_diff or (thumb_diff > 2.0)
+    verified = input_cleared and no_new_quota and chat_changed
+
+    reasons: list[str] = []
+    if not input_cleared:
+        reasons.append("ô nhập liệu vẫn còn prompt")
+    if not no_new_quota:
+        reasons.append(f"vẫn còn/xuất hiện lại thẻ quota ({lock_reason})")
+    if not chat_changed:
+        reasons.append(f"vùng chat chưa thấy thay đổi (diff={thumb_diff:.2f})")
+    detail = "Xác nhận gửi thành công!" if verified else "; ".join(reasons)
+    return VerifyResult(
+        verified=verified,
+        input_cleared=input_cleared,
+        no_new_quota=no_new_quota,
+        chat_changed=chat_changed,
+        detail=detail,
+        lock_reason=lock_reason,
+    )
+
+
+class BaseBackend:
+    name: str = "base"
+
+    def __init__(self, config: dict[str, Any], logger: logging.Logger) -> None:
+        self.config = config
+        self.logger = logger
+
+    def probe(self) -> tuple[bool, str]:
+        raise NotImplementedError
+
+    def read_text(self) -> str:
+        raise NotImplementedError
+
+    def click_retry_button(self, labels: list[str]) -> str | None:
+        raise NotImplementedError
+
+    def send_prompt(self, prompt: str, placeholders: list[str]) -> bool:
+        raise NotImplementedError
+
+    def close(self) -> None:
+        pass
+
+
+class UIABackend(BaseBackend):
+    name = "uia"
+
+    def __init__(self, config: dict[str, Any], logger: logging.Logger) -> None:
+        super().__init__(config, logger)
+        self.win: WindowInfo | None = None
+
+    def _walk_controls(
+        self,
+        root_ctrl: Any,
+        max_depth: int | None = None,
+        max_nodes: int = 12000,
+        budget_s: float = 8.0,
+        collect_details: bool = False,
+    ):
+        deadline = time.monotonic() + budget_s
+        stack: list[tuple[Any, int]] = [(root_ctrl, 0)]
+        texts: list[str] = []
+        seen_texts: set[str] = set()
+        details: list[tuple[int, str, str]] = []
+        buttons: list[tuple[int, str, Any, tuple[int, int, int, int]]] = []
+        edits: list[tuple[int, str, Any, tuple[int, int, int, int]]] = []
+        has_doc_or_edit = False
+        nodes = 0
+
+        while stack and nodes < max_nodes and time.monotonic() < deadline:
+            ctrl, depth = stack.pop()
+            nodes += 1
+            try:
+                ctype = ctrl.ControlTypeName
+                name = (ctrl.Name or "").strip()
+            except Exception:
+                continue
+
+            if ctype in ("DocumentControl", "EditControl"):
+                has_doc_or_edit = True
+
+            val_text = ""
+            try:
+                if ctype in ("EditControl", "TextControl", "DocumentControl"):
+                    vp = ctrl.GetValuePattern()
+                    if vp:
+                        val_text = (vp.Value or "").strip()
+            except Exception:
+                pass
+
+            legacy_texts: list[str] = []
+            try:
+                lp = ctrl.GetLegacyIAccessiblePattern()
+                if lp:
+                    for attr in (lp.Name, lp.Value, lp.Description):
+                        if attr and str(attr).strip():
+                            legacy_texts.append(str(attr).strip())
+            except Exception:
+                pass
+
+            doc_text = ""
+            if ctype in ("DocumentControl", "TextControl", "EditControl"):
+                try:
+                    tp = ctrl.GetTextPattern()
+                    if tp and tp.DocumentRange:
+                        raw_doc = (tp.DocumentRange.GetText(50000) or "").strip()
+                        if raw_doc:
+                            doc_text = raw_doc
+                except Exception:
+                    pass
+
+            for candidate in [name, val_text, doc_text, *legacy_texts]:
+                if candidate and candidate not in seen_texts:
+                    seen_texts.add(candidate)
+                    texts.append(candidate)
+                    if collect_details:
+                        details.append((depth, ctype, candidate))
+
+            try:
+                rect = ctrl.BoundingRectangle
+                box = (rect.left, rect.top, rect.right, rect.bottom)
+                w = rect.right - rect.left
+                h = rect.bottom - rect.top
+                is_enabled = bool(ctrl.IsEnabled)
+                is_offscreen = bool(ctrl.IsOffscreen)
+            except Exception:
+                box = (0, 0, 0, 0)
+                w = h = 0
+                is_enabled = False
+                is_offscreen = True
+
+            if is_enabled and not is_offscreen and w > 8 and h > 8:
+                if ctype in ("ButtonControl", "HyperlinkControl") and name:
+                    buttons.append((box[1], name, ctrl, box))
+                elif ctype in ("EditControl", "DocumentControl"):
+                    edits.append((box[1], f"{name} {val_text}".strip(), ctrl, box))
+
+            if max_depth is None or depth < max_depth:
+                try:
+                    children = ctrl.GetChildren()
+                    for child in reversed(children):
+                        stack.append((child, depth + 1))
+                except Exception:
+                    continue
+
+        if collect_details:
+            return texts, buttons, edits, has_doc_or_edit, details
+        return texts, buttons, edits, has_doc_or_edit
+
+    def _scan_window(self, max_depth: int | None = None, max_nodes: int = 12000, budget_s: float = 8.0):
+        import uiautomation as auto
+
+        self.win = find_codex_window(self.config)
+        if not self.win:
+            return None
+        root = auto.ControlFromHandle(self.win.hwnd)
+        return self._walk_controls(root, max_depth=max_depth, max_nodes=max_nodes, budget_s=budget_s)
+
+    def dump_all_text(self) -> tuple[WindowInfo | None, list[tuple[int, str, str]], str]:
+        """Deep unlimited-depth UIA walk for diagnostics."""
+        import uiautomation as auto
+
+        self.win = find_codex_window(self.config)
+        if not self.win:
+            return None, [], ""
+        root = auto.ControlFromHandle(self.win.hwnd)
+        texts, _, _, _, details = self._walk_controls(
+            root, max_depth=None, max_nodes=20000, budget_s=10.0, collect_details=True
+        )
+        return self.win, details, "\n".join(texts)
+
+    def probe(self) -> tuple[bool, str]:
+        try:
+            import uiautomation as _  # noqa: F401
+        except Exception as e:
+            return False, f"Không import được uiautomation: {e}"
+
+        self.win = find_codex_window(self.config)
+        if not self.win:
+            return False, "Không tìm thấy cửa sổ Codex Desktop trên desktop hiện tại."
+
+        res = self._scan_window()
+        if not res:
+            return False, "Không mở được UIA tree của cửa sổ Codex."
+        texts, _, _, _ = res
+        if len(texts) <= 4:
+            time.sleep(0.8)
+            res = self._scan_window()
+            if res:
+                texts, _, _, _ = res
+
+        non_title = [
+            t
+            for t in texts
+            if t != self.win.title
+            and normalize_text(t)
+            not in {"minimize", "maximize", "restore", "close", "system", "thu nho", "phong to", "dong"}
+        ]
+        total_chars = sum(len(t) for t in non_title)
+        if texts:
+            return True, f"Đọc được {len(non_title)} phần tử UIA ({total_chars} ký tự nội dung)."
+        return False, "UI Automation không đọc được phần tử text nào từ cửa sổ Codex."
+
+    def read_text(self) -> str:
+        res = self._scan_window()
+        if not res:
+            return ""
+        texts, _, _, _ = res
+        return "\n".join(texts)
+
+    def click_retry_button(self, labels: list[str]) -> str | None:
+        norm_labels = [normalize_text(l) for l in labels if normalize_text(l)]
+        res = self._scan_window()
+        if not res or not self.win:
+            return None
+        _, buttons, _, _ = res
+        matched = [b for b in buttons if _is_label_match(normalize_text(b[1]), norm_labels)]
+        if not matched:
+            return None
+
+        # Bottom-most matching button in conversation.
+        _, label, ctrl, box = max(matched, key=lambda item: item[0])
+        activate_window(self.win.hwnd)
+        try:
+            ip = ctrl.GetInvokePattern()
+            if ip:
+                ip.Invoke()
+                return label
+        except Exception:
+            pass
+        cx = (box[0] + box[2]) // 2
+        cy = (box[1] + box[3]) // 2
+        pyautogui.click(cx, cy)
+        return label
+
+    def send_prompt(self, prompt: str, placeholders: list[str]) -> bool:
+        self.win = find_codex_window(self.config)
+        if not self.win:
+            return False
+        activate_window(self.win.hwnd)
+        res = self._scan_window()
+        if not res:
+            return False
+        _, _, edits, _ = res
+        norm_phs = [normalize_text(p) for p in placeholders if normalize_text(p)]
+
+        target = None
+        for top, label, ctrl, box in edits:
+            nl = normalize_text(label)
+            if any(ph in nl for ph in norm_phs):
+                if target is None or top > target[0]:
+                    target = (top, label, ctrl, box)
+
+        if target is None and edits:
+            win_top = self.win.rect[1]
+            win_bot = self.win.rect[3]
+            threshold_y = win_top + int((win_bot - win_top) * 0.6)
+            wide_bottom = [e for e in edits if e[0] >= threshold_y and (e[3][2] - e[3][0]) >= 150]
+            if wide_bottom:
+                target = max(wide_bottom, key=lambda item: item[0])
+            else:
+                target = max(edits, key=lambda item: item[0])
+
+        if target is None:
+            return False
+
+        _, _, _, box = target
+        cx = (box[0] + box[2]) // 2
+        cy = (box[1] + box[3]) // 2
+        pyautogui.click(cx, cy)
+        time.sleep(0.2)
+        paste_and_submit(prompt)
+        return True
+
+
+class CDPBackend(BaseBackend):
+    name = "cdp"
+
+    def __init__(self, config: dict[str, Any], logger: logging.Logger) -> None:
+        super().__init__(config, logger)
+        self.cdp_url = str(config.get("cdp_url", "http://127.0.0.1:9222")).rstrip("/")
+        self._pw = None
+        self._browser = None
+        self._page = None
+
+    def _http_probe(self) -> tuple[bool, str]:
+        url = f"{self.cdp_url}/json/version"
+        try:
+            with urllib.request.urlopen(url, timeout=1.5) as resp:
+                if resp.status == 200:
+                    return True, "CDP endpoint phản hồi 200."
+                return False, f"CDP HTTP status {resp.status}"
+        except Exception as e:
+            return False, f"Không kết nối được {url} ({e})"
+
+    def _ensure_page(self):
+        from playwright.sync_api import sync_playwright
+
+        if self._page is not None:
+            try:
+                _ = self._page.url
+                return self._page
+            except Exception:
+                self.close()
+
+        self._pw = sync_playwright().start()
+        self._browser = self._pw.chromium.connect_over_cdp(self.cdp_url)
+        best_page = None
+        best_len = -1
+        for ctx in self._browser.contexts:
+            for page in ctx.pages:
+                if page.url.startswith("devtools://"):
+                    continue
+                try:
+                    txt_len = page.evaluate("() => (document.body && document.body.innerText || '').length")
+                except Exception:
+                    txt_len = 0
+                if txt_len > best_len:
+                    best_len = txt_len
+                    best_page = page
+        self._page = best_page
+        return self._page
+
+    def probe(self) -> tuple[bool, str]:
+        ok, msg = self._http_probe()
+        if not ok:
+            return False, msg
+        try:
+            page = self._ensure_page()
+            if not page:
+                self.close()
+                return False, "CDP mở nhưng chưa có page nội dung nào."
+            text = self.read_text()
+            return True, f"Kết nối Playwright CDP thành công ({len(text)} ký tự)."
+        except Exception as e:
+            self.close()
+            return False, f"Lỗi Playwright CDP: {e}"
+
+    def read_text(self) -> str:
+        page = self._ensure_page()
+        if not page:
+            return ""
+        return str(page.evaluate("() => (document.body ? document.body.innerText : '')") or "")
+
+    def click_retry_button(self, labels: list[str]) -> str | None:
+        page = self._ensure_page()
+        if not page:
+            return None
+        win = find_codex_window(self.config)
+        if win:
+            activate_window(win.hwnd)
+
+        norm_labels = [normalize_text(l) for l in labels if normalize_text(l)]
+        js = """
+        (normLabels) => {
+            const norm = (s) => (s || '').replace(/[đĐ]/g, 'd').normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').toLowerCase().replace(/\\s+/g, ' ').trim();
+            const els = Array.from(document.querySelectorAll('button, [role="button"], a'));
+            let best = null;
+            let bestTop = -1;
+            for (const el of els) {
+                if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
+                const r = el.getBoundingClientRect();
+                if (r.width < 8 || r.height < 8) continue;
+                const style = window.getComputedStyle(el);
+                if (style.display === 'none' || style.visibility === 'hidden') continue;
+                const txt = (el.innerText || el.getAttribute('aria-label') || '').trim();
+                const nt = norm(txt);
+                if (!nt || nt.length > 40) continue;
+                if (normLabels.some(l => nt === l || nt.startsWith(l + ' '))) {
+                    if (r.top >= bestTop) {
+                        bestTop = r.top;
+                        best = { el, txt };
+                    }
+                }
+            }
+            if (!best) return null;
+            best.el.click();
+            return best.txt;
+        }
+        """
+        return page.evaluate(js, norm_labels)
+
+    def send_prompt(self, prompt: str, placeholders: list[str]) -> bool:
+        page = self._ensure_page()
+        if not page:
+            return False
+        win = find_codex_window(self.config)
+        if win:
+            activate_window(win.hwnd)
+
+        norm_phs = [normalize_text(p) for p in placeholders if normalize_text(p)]
+        js = """
+        (normPhs) => {
+            const norm = (s) => (s || '').replace(/[đĐ]/g, 'd').normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').toLowerCase().replace(/\\s+/g, ' ').trim();
+            const els = Array.from(document.querySelectorAll('textarea, [contenteditable="true"], [role="textbox"]'));
+            let matched = null;
+            let matchedTop = -1;
+            let fallback = null;
+            let fallbackTop = -1;
+            for (const el of els) {
+                const r = el.getBoundingClientRect();
+                if (r.width < 50 || r.height < 16) continue;
+                const style = window.getComputedStyle(el);
+                if (style.display === 'none' || style.visibility === 'hidden') continue;
+                const meta = norm([el.getAttribute('placeholder'), el.getAttribute('aria-label'), el.dataset.placeholder, el.innerText].filter(Boolean).join(' '));
+                if (normPhs.some(p => meta.includes(p)) && r.top >= matchedTop) {
+                    matchedTop = r.top;
+                    matched = el;
+                }
+                if (r.top >= fallbackTop) {
+                    fallbackTop = r.top;
+                    fallback = el;
+                }
+            }
+            const target = matched || fallback;
+            if (!target) return null;
+            target.focus();
+            const r = target.getBoundingClientRect();
+            return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+        }
+        """
+        coords = page.evaluate(js, norm_phs)
+        if not coords:
+            return False
+        page.mouse.click(coords["x"], coords["y"])
+        page.keyboard.press("Control+A")
+        page.keyboard.press("Backspace")
+        page.keyboard.insert_text(prompt)
+        time.sleep(0.25)
+        page.keyboard.press("Enter")
+        return True
+
+    def close(self) -> None:
+        try:
+            if self._browser is not None:
+                self._browser.close()
+        except Exception:
+            pass
+        try:
+            if self._pw is not None:
+                self._pw.stop()
+        except Exception:
+            pass
+        self._page = None
+        self._browser = None
+        self._pw = None
+
+
+class OCRBackend(BaseBackend):
+    name = "ocr"
+
+    def __init__(self, config: dict[str, Any], logger: logging.Logger) -> None:
+        super().__init__(config, logger)
+        self._ocr = None
+        self.last_boxes: list[OCRBox] = []
+        self.last_capture_source: str = ""
+
+    def _get_ocr(self):
+        if self._ocr is None:
+            from rapidocr_onnxruntime import RapidOCR
+
+            self._ocr = RapidOCR()
+        return self._ocr
+
+    def extract_text_from_image(
+        self,
+        bgr_image: np.ndarray,
+        origin_x: int = 0,
+        origin_y: int = 0,
+    ) -> tuple[str, list[OCRBox]]:
+        """Run RapidOCR on an image array and return joined text + screen-mapped boxes."""
+        ocr = self._get_ocr()
+        result, _ = ocr(bgr_image)
+        boxes: list[OCRBox] = []
+        lines: list[str] = []
+        if result:
+            for item in result:
+                poly, text, score = item[0], str(item[1]).strip(), float(item[2])
+                if not text:
+                    continue
+                xs = [float(p[0]) for p in poly]
+                ys = [float(p[1]) for p in poly]
+                cx = origin_x + int(sum(xs) / len(xs))
+                cy = origin_y + int(sum(ys) / len(ys))
+                top_y = origin_y + int(min(ys))
+                boxes.append(
+                    OCRBox(
+                        text=text,
+                        norm_text=normalize_text(text),
+                        compact_text=compact_text(text),
+                        score=score,
+                        cx_screen=cx,
+                        cy_screen=cy,
+                        top_screen=top_y,
+                    )
+                )
+                lines.append(text)
+        boxes.sort(key=lambda b: (b.top_screen, b.cx_screen))
+        self.last_boxes = boxes
+        return "\n".join(lines), boxes
+
+    def _capture_window_printwindow(self, win: WindowInfo) -> tuple[np.ndarray, int, int] | None:
+        """Capture window offscreen via Win32 PrintWindow(PW_RENDERFULLCONTENT) to avoid occlusion."""
+        width = win.rect[2] - win.rect[0]
+        height = win.rect[3] - win.rect[1]
+        if width <= 0 or height <= 0:
+            return None
+
+        class BITMAPINFOHEADER(ctypes.Structure):
+            _fields_ = [
+                ("biSize", wintypes.DWORD),
+                ("biWidth", wintypes.LONG),
+                ("biHeight", wintypes.LONG),
+                ("biPlanes", wintypes.WORD),
+                ("biBitCount", wintypes.WORD),
+                ("biCompression", wintypes.DWORD),
+                ("biSizeImage", wintypes.DWORD),
+                ("biXPelsPerMeter", wintypes.LONG),
+                ("biYPelsPerMeter", wintypes.LONG),
+                ("biClrUsed", wintypes.DWORD),
+                ("biClrImportant", wintypes.DWORD),
+            ]
+
+        class BITMAPINFO(ctypes.Structure):
+            _fields_ = [("bmiHeader", BITMAPINFOHEADER), ("bmiColors", wintypes.DWORD * 3)]
+
+        gdi32 = ctypes.windll.gdi32
+        wnd_dc = user32.GetWindowDC(win.hwnd)
+        if not wnd_dc:
+            return None
+        mem_dc = gdi32.CreateCompatibleDC(wnd_dc)
+        bmp = gdi32.CreateCompatibleBitmap(wnd_dc, width, height)
+        old_bmp = gdi32.SelectObject(mem_dc, bmp) if (mem_dc and bmp) else None
+        try:
+            if not mem_dc or not bmp:
+                return None
+            ok = user32.PrintWindow(win.hwnd, mem_dc, 2)
+            if not ok:
+                return None
+            bmi = BITMAPINFO()
+            bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+            bmi.bmiHeader.biWidth = width
+            bmi.bmiHeader.biHeight = -height
+            bmi.bmiHeader.biPlanes = 1
+            bmi.bmiHeader.biBitCount = 32
+            bmi.bmiHeader.biCompression = 0
+            buf = ctypes.create_string_buffer(width * height * 4)
+            rows = gdi32.GetDIBits(mem_dc, bmp, 0, height, buf, ctypes.byref(bmi), 0)
+            if rows != height:
+                return None
+            arr = np.frombuffer(buf, dtype=np.uint8).reshape((height, width, 4))[:, :, :3].copy()
+            if arr.size == 0 or float(arr.std()) <= 3.0:
+                return None
+            return arr, win.rect[0], win.rect[1]
+        except Exception:
+            return None
+        finally:
+            if mem_dc and old_bmp:
+                gdi32.SelectObject(mem_dc, old_bmp)
+            if bmp:
+                gdi32.DeleteObject(bmp)
+            if mem_dc:
+                gdi32.DeleteDC(mem_dc)
+            user32.ReleaseDC(win.hwnd, wnd_dc)
+
+    def _capture_mss_bgr(self, win: WindowInfo) -> tuple[np.ndarray, int, int]:
+        with mss.mss() as sct:
+            virt = sct.monitors[0]
+            v_left, v_top = virt["left"], virt["top"]
+            v_right = v_left + virt["width"]
+            v_bottom = v_top + virt["height"]
+
+            left = max(v_left, win.rect[0])
+            top = max(v_top, win.rect[1])
+            right = min(v_right, win.rect[2])
+            bottom = min(v_bottom, win.rect[3])
+            width = max(1, right - left)
+            height = max(1, bottom - top)
+
+            shot = sct.grab({"left": left, "top": top, "width": width, "height": height})
+            arr = np.array(shot)[:, :, :3]
+            return arr, left, top
+
+    def scan_banner_zone(
+        self,
+        full_bgr: np.ndarray,
+        origin_x: int = 0,
+        origin_y: int = 0,
+    ) -> tuple[str, list[OCRBox]]:
+        """Scan ONLY the lower floating-banner + input zone to avoid upper chat history false positives."""
+        h = full_bgr.shape[0]
+        banner_ratio = min(0.8, max(0.25, float(self.config.get("ocr_banner_zone_ratio", 0.48))))
+        split_y = int(h * (1.0 - banner_ratio))
+        if split_y <= 20 or (h - split_y) < 40:
+            return self.extract_text_from_image(full_bgr, origin_x=origin_x, origin_y=origin_y)
+        banner_bgr = full_bgr[split_y:, :, :]
+        return self.extract_text_from_image(banner_bgr, origin_x=origin_x, origin_y=origin_y + split_y)
+
+    def scan_image_regions(
+        self,
+        full_bgr: np.ndarray,
+        origin_x: int = 0,
+        origin_y: int = 0,
+    ) -> tuple[str, list[OCRBox]]:
+        """Scan floating-banner bottom region first; ignore upper history when ocr_banner_only_for_quota=True."""
+        if self.config.get("ocr_banner_only_for_quota", True):
+            banner_text, banner_boxes = self.scan_banner_zone(full_bgr, origin_x=origin_x, origin_y=origin_y)
+            self.last_boxes = banner_boxes
+            return banner_text, banner_boxes
+
+        h = full_bgr.shape[0]
+        bottom_ratio = min(0.9, max(0.25, float(self.config.get("ocr_scan_bottom_ratio", 0.55))))
+        split_y = int(h * (1.0 - bottom_ratio))
+        if split_y <= 20 or (h - split_y) < 40:
+            return self.extract_text_from_image(full_bgr, origin_x=origin_x, origin_y=origin_y)
+
+        bottom_bgr = full_bgr[split_y:, :, :]
+        bottom_text, bottom_boxes = self.extract_text_from_image(
+            bottom_bgr, origin_x=origin_x, origin_y=origin_y + split_y
+        )
+        notice = parse_quota_notice(
+            bottom_text, self.config, resume_prompt=self.config.get("resume_prompt")
+        )
+        if notice:
+            self.last_boxes = bottom_boxes
+            return bottom_text, bottom_boxes
+
+        top_bgr = full_bgr[:split_y, :, :]
+        _, top_boxes = self.extract_text_from_image(top_bgr, origin_x=origin_x, origin_y=origin_y)
+        combined = sorted(top_boxes + bottom_boxes, key=lambda b: (b.top_screen, b.cx_screen))
+        self.last_boxes = combined
+        return "\n".join(b.text for b in combined), combined
+
+    @staticmethod
+    def _make_thumb(bgr: np.ndarray) -> np.ndarray:
+        if bgr.size == 0:
+            return np.zeros((96, 160), dtype=np.uint8)
+        from PIL import Image
+
+        gray = np.mean(bgr, axis=2).astype(np.uint8)
+        pil_img = Image.fromarray(gray).resize((160, 96))
+        return np.array(pil_img, dtype=np.uint8)
+
+    def analyze_zones_from_image(
+        self,
+        full_bgr: np.ndarray,
+        origin_x: int = 0,
+        origin_y: int = 0,
+        capture_source: str = "",
+        window_rect: tuple[int, int, int, int] = (0, 0, 0, 0),
+    ) -> ZoneSnapshot:
+        """Extract banner, input, and chat zones from a full window BGR image."""
+        h = full_bgr.shape[0]
+        banner_ratio = min(0.8, max(0.25, float(self.config.get("ocr_banner_zone_ratio", 0.48))))
+        input_ratio = min(0.45, max(0.12, float(self.config.get("ocr_input_zone_ratio", 0.22))))
+        chat_top_ratio = min(0.6, max(0.05, float(self.config.get("ocr_chat_zone_top_ratio", 0.25))))
+
+        banner_split_y = max(0, int(h * (1.0 - banner_ratio)))
+        input_split_y = max(banner_split_y, int(h * (1.0 - input_ratio)))
+        chat_top_y = min(input_split_y, int(h * chat_top_ratio))
+
+        banner_text, banner_boxes = self.extract_text_from_image(
+            full_bgr[banner_split_y:, :, :], origin_x=origin_x, origin_y=origin_y + banner_split_y
+        )
+        input_screen_y = origin_y + input_split_y
+        input_boxes = [b for b in banner_boxes if b.top_screen >= input_screen_y]
+        if not input_boxes:
+            # Also OCR strict input crop if needed
+            _, input_boxes = self.extract_text_from_image(
+                full_bgr[input_split_y:, :, :], origin_x=origin_x, origin_y=origin_y + input_split_y
+            )
+        input_text = "\n".join(b.text for b in input_boxes)
+
+        chat_crop = full_bgr[chat_top_y:input_split_y, :, :]
+        if chat_crop.shape[0] >= 30:
+            chat_text, chat_boxes = self.extract_text_from_image(
+                chat_crop, origin_x=origin_x, origin_y=origin_y + chat_top_y
+            )
+        else:
+            chat_text, chat_boxes = "", []
+
+        self.last_boxes = banner_boxes
+        self.last_capture_source = capture_source
+        return ZoneSnapshot(
+            banner_text=banner_text,
+            banner_boxes=banner_boxes,
+            input_text=input_text,
+            input_boxes=input_boxes,
+            chat_text=chat_text,
+            chat_boxes=chat_boxes,
+            chat_thumb=self._make_thumb(chat_crop),
+            capture_source=capture_source,
+            window_rect=window_rect,
+        )
+
+    def capture_window_image(self, win: WindowInfo, prefer_mss: bool = False) -> tuple[np.ndarray, int, int, str]:
+        """Capture target window BGR image via PrintWindow or mss."""
+        if not prefer_mss and self.config.get("ocr_use_printwindow", True) and not win.is_minimized:
+            pw_res = self._capture_window_printwindow(win)
+            if pw_res is not None and pw_res[0].size > 0:
+                return pw_res[0], pw_res[1], pw_res[2], "PrintWindow"
+        arr, ox, oy = self._capture_mss_bgr(win)
+        if arr.size > 0:
+            return arr, ox, oy, "mss"
+        if self.config.get("ocr_use_printwindow", True) and not win.is_minimized:
+            pw_res = self._capture_window_printwindow(win)
+            if pw_res is not None and pw_res[0].size > 0:
+                return pw_res[0], pw_res[1], pw_res[2], "PrintWindow"
+        return np.zeros((0, 0, 3), dtype=np.uint8), win.rect[0], win.rect[1], ""
+
+    def capture_zones(self, win: WindowInfo | None = None, prefer_mss: bool = True) -> ZoneSnapshot | None:
+        """Capture and analyze banner, input, and chat zones for the active target window."""
+        target = win or find_codex_window(self.config)
+        if not target:
+            return None
+        if target.is_minimized:
+            activate_window(target.hwnd)
+            target = find_codex_window(self.config) or target
+        arr, ox, oy, src = self.capture_window_image(target, prefer_mss=prefer_mss)
+        if arr.size == 0:
+            return None
+        snap = self.analyze_zones_from_image(
+            arr, origin_x=ox, origin_y=oy, capture_source=src, window_rect=target.rect
+        )
+        # If PrintWindow came back almost empty, retry once with mss
+        if src == "PrintWindow" and len(snap.banner_boxes) < 2:
+            m_arr, mx, my = self._capture_mss_bgr(target)
+            if m_arr.size > 0:
+                snap = self.analyze_zones_from_image(
+                    m_arr, origin_x=mx, origin_y=my, capture_source="mss", window_rect=target.rect
+                )
+        return snap
+
+    def probe(self) -> tuple[bool, str]:
+        win = find_codex_window(self.config)
+        if not win:
+            return False, "Không tìm thấy cửa sổ Codex Desktop trên desktop hiện tại."
+        try:
+            self._get_ocr()
+            if win.is_minimized:
+                return True, f"RapidOCR sẵn sàng (cửa sổ '{win.title}' đang thu nhỏ, sẽ khôi phục khi quét)."
+            text = self.read_text()
+            if not self.last_capture_source:
+                return False, "Ảnh chụp cửa sổ Codex bị rỗng."
+            return (
+                True,
+                f"RapidOCR sẵn sàng (cửa sổ '{win.title}', nguồn {self.last_capture_source}, đọc được {len(self.last_boxes)} dòng / {len(text)} ký tự).",
+            )
+        except Exception as e:
+            return False, f"Lỗi khởi tạo OCR: {e}"
+
+    def read_text(self) -> str:
+        win = find_codex_window(self.config)
+        if not win:
+            return ""
+        if win.is_minimized:
+            activate_window(win.hwnd)
+            win = find_codex_window(self.config) or win
+
+        pw_text = ""
+        pw_boxes: list[OCRBox] = []
+        pw_notice = None
+        used_pw = False
+
+        if self.config.get("ocr_use_printwindow", True):
+            pw_res = self._capture_window_printwindow(win)
+            if pw_res is not None and pw_res[0].size > 0:
+                used_pw = True
+                pw_text, pw_boxes = self.scan_image_regions(pw_res[0], origin_x=pw_res[1], origin_y=pw_res[2])
+                pw_notice = parse_quota_notice(
+                    pw_text, self.config, resume_prompt=self.config.get("resume_prompt")
+                )
+                if pw_notice is not None and len(pw_boxes) >= 2:
+                    self.last_capture_source = "PrintWindow"
+                    return pw_text
+
+        mss_arr, mx, my = self._capture_mss_bgr(win)
+        if mss_arr.size > 0:
+            mss_text, mss_boxes = self.scan_image_regions(mss_arr, origin_x=mx, origin_y=my)
+            mss_notice = parse_quota_notice(
+                mss_text, self.config, resume_prompt=self.config.get("resume_prompt")
+            )
+            if not used_pw or mss_notice is not None or len(mss_boxes) >= len(pw_boxes):
+                self.last_capture_source = "mss"
+                self.last_boxes = mss_boxes
+                return mss_text
+
+        self.last_capture_source = "PrintWindow" if used_pw else ""
+        self.last_boxes = pw_boxes
+        return pw_text
+
+    def find_matching_boxes(self, boxes: list[OCRBox], targets: list[str], exact_short: bool) -> list[OCRBox]:
+        norm_targets = [normalize_text(t) for t in targets if normalize_text(t)]
+        compact_targets = [compact_text(t) for t in targets if compact_text(t)]
+        if exact_short:
+            return [b for b in boxes if _is_label_match(b.norm_text, norm_targets)]
+        matched: list[OCRBox] = []
+        for b in boxes:
+            if (
+                any(t in b.norm_text for t in norm_targets)
+                or any(ct in b.compact_text for ct in compact_targets)
+                or any(
+                    len(ct) >= 6
+                    and len(b.compact_text) <= len(ct) + 8
+                    and difflib.SequenceMatcher(None, b.compact_text, ct).ratio() >= 0.78
+                    for ct in compact_targets
+                )
+            ):
+                matched.append(b)
+        return matched
+
+    def click_retry_button(self, labels: list[str]) -> str | None:
+        win = find_codex_window(self.config)
+        if not win:
+            return None
+        activate_window(win.hwnd)
+        self.read_text()
+        matched = self.find_matching_boxes(self.last_boxes, labels, exact_short=True)
+        if not matched:
+            return None
+        best = max(matched, key=lambda b: b.top_screen)
+        pyautogui.click(best.cx_screen, best.cy_screen)
+        return best.text
+
+    def send_prompt(self, prompt: str, placeholders: list[str]) -> bool:
+        return self.send_prompt_safe(prompt, placeholders)
+
+    def send_prompt_safe(self, prompt: str, placeholders: list[str] | None = None) -> bool:
+        """Click input box, paste UTF-8 prompt via Ctrl+V, press Enter, and fallback-click send arrow ONLY if still unsubmitted."""
+        win = find_codex_window(self.config)
+        if not win:
+            return False
+        activate_window(win.hwnd)
+        win = find_codex_window(self.config) or win
+
+        if placeholders is None:
+            _, _, placeholders, _ = resolve_target_config(self.config)
+
+        snap = self.capture_zones(win, prefer_mss=True)
+        boxes = snap.banner_boxes if snap else self.last_boxes
+
+        win_top = win.rect[1]
+        win_bot = win.rect[3]
+        bottom_threshold = win_top + int((win_bot - win_top) * 0.55)
+        bottom_boxes = [b for b in boxes if b.top_screen >= bottom_threshold]
+        matched = self.find_matching_boxes(bottom_boxes, placeholders, exact_short=False)
+
+        if matched:
+            target = max(matched, key=lambda b: b.top_screen)
+            click_x, click_y = target.cx_screen, target.cy_screen
+        else:
+            rel_x = float(self.config.get("ocr_fallback_input_rel_x", 0.55))
+            off_y = int(self.config.get("ocr_fallback_input_offset_from_bottom", 90))
+            click_x = win.rect[0] + int((win.rect[2] - win.rect[0]) * rel_x)
+            click_y = max(win.rect[1] + 50, win.rect[3] - off_y)
+
+        pyautogui.click(click_x, click_y)
+        time.sleep(0.2)
+        paste_and_submit(prompt)
+
+        # Wait briefly and check if input still has the prompt; only click send arrow if Enter did not submit
+        time.sleep(1.8)
+        post_input_snap = self.capture_zones(win, prefer_mss=True)
+        if post_input_snap and is_prompt_still_in_input(post_input_snap.input_text, prompt, placeholders):
+            win_w = win.rect[2] - win.rect[0]
+            send_x = win.rect[0] + min(win_w - 65, int(win_w * 0.88))
+            send_y = max(win.rect[1] + 60, win.rect[3] - 48)
+            pyautogui.click(send_x, send_y)
+            time.sleep(0.4)
+        return True
+
+    def analyze_target_chat_in_image(
+        self,
+        full_bgr: np.ndarray,
+        target_chat_name: str,
+        origin_x: int = 0,
+        origin_y: int = 0,
+    ) -> tuple[bool, bool, OCRBox | None]:
+        """Check whether target_chat_name is active in header or clickable in left sidebar.
+
+        Returns (found, already_active, sidebar_box).
+        """
+        if not target_chat_name or not target_chat_name.strip() or full_bgr.size == 0:
+            return True, True, None
+
+        h, w = full_bgr.shape[:2]
+        sidebar_ratio = min(0.40, max(0.16, float(self.config.get("ocr_sidebar_width_ratio", 0.28))))
+        header_x0 = int(w * 0.22)
+        header_y1 = max(40, int(h * 0.14))
+
+        # 1. Check main-pane top header first (already on target chat?)
+        # Split wide header into <=800px chunks so RapidOCR does not downscale small 14px title text
+        if w - header_x0 >= 80:
+            chunk_w = 800
+            stride = 650
+            x_cur = header_x0
+            while x_cur < w:
+                x_end = min(w, x_cur + chunk_w)
+                _, hdr_boxes = self.extract_text_from_image(
+                    full_bgr[:header_y1, x_cur:x_end, :],
+                    origin_x=origin_x + x_cur,
+                    origin_y=origin_y,
+                )
+                for box in hdr_boxes:
+                    if match_chat_name_score(box, target_chat_name) >= 0.72:
+                        return True, True, None
+                if x_end >= w:
+                    break
+                x_cur += stride
+
+        # 2. Check left sidebar list
+        sidebar_x1 = min(max(260, int(w * sidebar_ratio)), int(w * 0.40))
+        sidebar_y0 = int(h * 0.04)
+        if sidebar_x1 >= 80 and h - sidebar_y0 >= 60:
+            _, side_boxes = self.extract_text_from_image(
+                full_bgr[sidebar_y0:, :sidebar_x1, :],
+                origin_x=origin_x,
+                origin_y=origin_y + sidebar_y0,
+            )
+            scored = [(match_chat_name_score(b, target_chat_name), b) for b in side_boxes]
+            scored = [item for item in scored if item[0] >= 0.72]
+            if scored:
+                scored.sort(key=lambda item: (item[0], -item[1].top_screen), reverse=True)
+                return True, False, scored[0][1]
+
+        return False, False, None
+
+    def ensure_target_chat_selected(self, win: WindowInfo, target_chat_name: str) -> tuple[bool, str]:
+        """Verify target chat is open or click it in sidebar. If target_chat_name is empty, keep current."""
+        target = (target_chat_name or "").strip()
+        if not target:
+            return True, "Để trống tên đoạn chat -> dùng đoạn chat đang mở."
+
+        arr, ox, oy, _ = self.capture_window_image(win, prefer_mss=True)
+        if arr.size == 0:
+            return False, "Không chụp được ảnh cửa sổ để kiểm tra đoạn chat mục tiêu."
+
+        found, already_active, sidebar_box = self.analyze_target_chat_in_image(
+            arr, target, origin_x=ox, origin_y=oy
+        )
+        if already_active:
+            return True, f"Đang mở sẵn đúng đoạn chat '{target}'."
+        if found and sidebar_box is not None:
+            pyautogui.click(sidebar_box.cx_screen, sidebar_box.cy_screen)
+            time.sleep(1.5)
+            return (
+                True,
+                f"Đã chuyển sang đoạn chat '{sidebar_box.text}' tại ({sidebar_box.cx_screen}, {sidebar_box.cy_screen}).",
+            )
+        return (
+            False,
+            f"Không tìm thấy đoạn chat '{target}' trên tiêu đề/sidebar -> bỏ qua để tránh gửi nhầm.",
+        )
+
+
+class HybridBackend(BaseBackend):
+    """Combines UIA and OCR: checks UIA first, automatically scans OCR if UIA misses quota."""
+
+    name = "hybrid"
+
+    def __init__(self, config: dict[str, Any], logger: logging.Logger) -> None:
+        super().__init__(config, logger)
+        self.uia = UIABackend(config, logger)
+        self.ocr = OCRBackend(config, logger)
+        self._uia_ok = False
+        self._ocr_ok = False
+
+    def probe(self) -> tuple[bool, str]:
+        ocr_ok, ocr_msg = self.ocr.probe()
+        uia_ok, uia_msg = self.uia.probe()
+        self._ocr_ok = ocr_ok
+        self._uia_ok = uia_ok
+        if ocr_ok or uia_ok:
+            return True, f"Hybrid (OCR={'OK' if ocr_ok else 'OFF'}: {ocr_msg} | UIA={'OK' if uia_ok else 'OFF'}: {uia_msg})"
+        return False, f"Cả UIA và OCR đều không khả dụng ({ocr_msg})"
+
+    def read_text(self) -> str:
+        uia_text = ""
+        if self._uia_ok:
+            try:
+                uia_text = self.uia.read_text()
+                if parse_quota_notice(uia_text, self.config, resume_prompt=self.config.get("resume_prompt")):
+                    return uia_text
+            except Exception:
+                uia_text = ""
+
+        if self._ocr_ok:
+            ocr_text = self.ocr.read_text()
+            if uia_text and ocr_text:
+                return f"{uia_text}\n{ocr_text}"
+            return ocr_text or uia_text
+        return uia_text
+
+    def click_retry_button(self, labels: list[str]) -> str | None:
+        if self._ocr_ok:
+            clicked = self.ocr.click_retry_button(labels)
+            if clicked:
+                return clicked
+        if self._uia_ok:
+            return self.uia.click_retry_button(labels)
+        return None
+
+    def send_prompt(self, prompt: str, placeholders: list[str]) -> bool:
+        if self._ocr_ok and self.ocr.send_prompt(prompt, placeholders):
+            return True
+        if self._uia_ok:
+            return self.uia.send_prompt(prompt, placeholders)
+        return False
+
+    def close(self) -> None:
+        self.uia.close()
+        self.ocr.close()
+
+
+def select_backend(
+    config: dict[str, Any],
+    logger: logging.Logger,
+    forced: str | None = None,
+    exclude: set[str] | None = None,
+) -> BaseBackend | None:
+    """Select backend based on configured mode ('ocr' default, 'hybrid', 'auto', 'cdp', 'uia')."""
+    mode = get_configured_mode(config, forced=forced)
+    mapping = {
+        "ocr": OCRBackend,
+        "hybrid": HybridBackend,
+        "uia": UIABackend,
+        "cdp": CDPBackend,
+    }
+    if mode == "auto":
+        order = ["cdp", "hybrid"]
+    else:
+        order = [mode]
+    excluded = exclude or set()
+
+    for idx, key in enumerate(order, start=1):
+        if key in excluded:
+            continue
+        cls = mapping.get(key)
+        if not cls:
+            logger.error("Mode/Backend không hợp lệ: %s", key)
+            continue
+        backend = cls(config, logger)
+        ok, detail = backend.probe()
+        prefix = f"Cách {idx}" if len(order) > 1 else f"Mode ({key})"
+        if ok:
+            logger.info("[%s - %s] SẴN SÀNG: %s", prefix, key.upper(), detail)
+            return backend
+        logger.warning("[%s - %s] Không khả dụng: %s", prefix, key.upper(), detail)
+        backend.close()
+    return None
+
+
+def log_desktop_diagnostic(config: dict[str, Any], logger: logging.Logger) -> None:
+    """Explain cleanly if Codex process is running on another desktop session/station."""
+    procs = find_codex_processes(config.get("process_names", DEFAULT_CONFIG["process_names"]))
+    desktop = get_current_desktop_name()
+    if procs:
+        pids = ", ".join(str(p["pid"]) for p in procs)
+        logger.error(
+            "Tìm thấy tiến trình Codex đang chạy (PID: %s), nhưng không thấy cửa sổ trên desktop hiện tại ('%s'). "
+            "Nếu bạn đang chạy từ terminal sandbox/service, hãy bấm đúp test_read_codex.bat hoặc start_watcher.bat trên desktop Windows chính.",
+            pids,
+            desktop,
+        )
+    else:
+        logger.error(
+            "Không tìm thấy tiến trình Codex Desktop nào đang chạy (desktop hiện tại: '%s'). Hãy mở Codex trước khi chạy watcher.",
+            desktop,
+        )
+
+
+class HistoryStore:
+    """Persist daily quota reset & verified resume history in JSON."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._lock = threading.Lock()
+
+    def _read_all_unlocked(self) -> list[dict[str, Any]]:
+        if not self.path.exists():
+            return []
+        try:
+            with self.path.open("r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, list) else []
+        except Exception:
+            return []
+
+    def _write_all_unlocked(self, items: list[dict[str, Any]]) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.path.open("w", encoding="utf-8") as f:
+            json.dump(items, f, ensure_ascii=False, indent=2)
+
+    def add_record(
+        self,
+        target_app: str,
+        reset_time: str,
+        wake_time: str,
+        attempts: int,
+        status: str,
+        note: str = "",
+        now: datetime.datetime | None = None,
+    ) -> dict[str, Any]:
+        ts = now or datetime.datetime.now()
+        entry = {
+            "timestamp": ts.strftime("%Y-%m-%d %H:%M:%S"),
+            "date": ts.date().isoformat(),
+            "time": ts.strftime("%H:%M:%S"),
+            "target_app": target_app,
+            "reset_time": reset_time,
+            "wake_time": wake_time,
+            "attempts": attempts,
+            "status": status,
+            "note": note,
+        }
+        with self._lock:
+            items = self._read_all_unlocked()
+            items.append(entry)
+            self._write_all_unlocked(items[-500:])
+        return entry
+
+    def get_today_records(self, today: datetime.date | None = None) -> list[dict[str, Any]]:
+        day_str = (today or datetime.date.today()).isoformat()
+        with self._lock:
+            return [item for item in self._read_all_unlocked() if item.get("date") == day_str]
+
+    def get_all_records(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return self._read_all_unlocked()
+
+    def clear_all(self) -> None:
+        with self._lock:
+            self._write_all_unlocked([])
+
+
+class WatcherEngine:
+    """Thread-safe quota watcher with countdown, Verify-until-Success, and GUI/Tray hooks."""
+
+    def __init__(
+        self,
+        config: dict[str, Any],
+        logger: logging.Logger,
+        config_path: Path = DEFAULT_CONFIG_PATH,
+        on_status: Callable[[str, str, str, datetime.datetime | None, int], None] | None = None,
+        on_log: Callable[[str, str], None] | None = None,
+        on_notify: Callable[[str, str, str], None] | None = None,
+        on_history_update: Callable[[], None] | None = None,
+        before_ocr_capture: Callable[[], None] | None = None,
+        after_ocr_capture: Callable[[], None] | None = None,
+        dry_run: bool = False,
+        forced_mode: str | None = None,
+    ) -> None:
+        self.config = dict(config)
+        self.logger = logger
+        self.config_path = config_path
+        self.on_status = on_status
+        self.on_log = on_log
+        self.on_notify = on_notify
+        self.on_history_update = on_history_update
+        self.before_ocr_capture = before_ocr_capture
+        self.after_ocr_capture = after_ocr_capture
+        self.dry_run = dry_run
+        self.forced_mode = forced_mode
+
+        hist_cfg = Path(str(self.config.get("history_file") or "history.json"))
+        hist_path = hist_cfg if hist_cfg.is_absolute() else (self.config_path.parent / hist_cfg)
+        self.history = HistoryStore(hist_path)
+        self.keep_awake = KeepAwake()
+
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._pause_event = threading.Event()
+        self._scan_now_event = threading.Event()
+        self._send_now_event = threading.Event()
+        self._thread: threading.Thread | None = None
+
+        self.success_count = 0
+        self.is_paused = False
+        self.is_running = False
+
+    def _log(self, level: str, msg: str) -> None:
+        if level == "WARNING":
+            self.logger.warning(msg)
+        elif level == "ERROR":
+            self.logger.error(msg)
+        else:
+            self.logger.info(msg)
+        if self.on_log:
+            try:
+                self.on_log(level, msg)
+            except Exception:
+                pass
+
+    def _status(
+        self,
+        code: str,
+        title: str,
+        subtitle: str = "",
+        wake_dt: datetime.datetime | None = None,
+    ) -> None:
+        if self.on_status:
+            try:
+                self.on_status(code, title, subtitle, wake_dt, self.success_count)
+            except Exception:
+                pass
+
+    def _notify(self, title: str, msg: str, kind: str) -> None:
+        if self.on_notify:
+            try:
+                self.on_notify(title, msg, kind)
+            except Exception:
+                pass
+
+    def update_config(self, new_cfg: dict[str, Any]) -> None:
+        with self._lock:
+            self.config.update(new_cfg)
+            self._apply_keep_awake()
+
+    def _get_cfg(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self.config)
+
+    def _apply_keep_awake(self, force_display_on: bool = False) -> None:
+        if self.config.get("prevent_sleep", True):
+            keep_display = force_display_on or (not self.config.get("allow_display_off_while_waiting", True))
+            self.keep_awake.enable(keep_display=keep_display)
+        else:
+            self.keep_awake.disable()
+
+    def _wake_display_if_needed(self, cfg: dict[str, Any], reason: str) -> None:
+        if not cfg.get("allow_display_off_while_waiting", True):
+            return
+        if self.keep_awake.display_held:
+            return
+        keep_sys = bool(cfg.get("prevent_sleep", True))
+        self.keep_awake.pulse_display_on(keep_system=keep_sys)
+        settle = max(0.0, float(cfg.get("wake_display_settle_seconds", 2.0)))
+        self._log("INFO", f"Đánh thức màn hình ({reason}), chờ {settle:.0f}s cho màn hình sáng hẳn...")
+        if settle > 0:
+            self._sleep_interruptible(settle, break_on_pause=False)
+
+    def _release_display_if_allowed(self, cfg: dict[str, Any]) -> None:
+        if cfg.get("allow_display_off_while_waiting", True):
+            self.keep_awake.release_display_hold(keep_system=bool(cfg.get("prevent_sleep", True)))
+
+    def ensure_target_ready(self, launch_if_missing: bool = True) -> tuple[bool, str]:
+        """Restore/focus target window if running, or launch executable and wait until window opens."""
+        cfg = self._get_cfg()
+        app_name = str(cfg.get("target_app") or "Codex")
+        win = find_codex_window(cfg)
+        if win:
+            activate_window(win.hwnd)
+            return True, f"Đã khôi phục và đưa cửa sổ '{win.title}' lên phía trước."
+
+        if not launch_if_missing:
+            return False, f"Không tìm thấy cửa sổ {app_name} trên desktop hiện tại."
+
+        exe_path = discover_codex_executable(cfg)
+        if not exe_path:
+            return (
+                False,
+                f"Không tìm thấy file thực thi {app_name}. Hãy chọn đường dẫn trong tab Cấu hình.",
+            )
+
+        self._log("INFO", f"Chưa thấy {app_name} chạy -> đang khởi chạy: {exe_path}")
+        try:
+            launch_executable(exe_path)
+        except Exception as e:
+            return False, f"Lỗi khi mở {app_name} ({exe_path}): {e}"
+
+        timeout_s = max(5, int(cfg.get("codex_launch_wait_timeout_seconds", 25)))
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline and not self._stop_event.is_set():
+            win = find_codex_window(cfg)
+            if win:
+                time.sleep(2.0)
+                activate_window(win.hwnd)
+                return True, f"Đã khởi chạy và đưa '{win.title}' lên phía trước."
+            time.sleep(1.0)
+
+        return False, f"Đã khởi chạy {app_name} nhưng quá {timeout_s}s vẫn chưa thấy cửa sổ chính."
+
+    def focus_target_window(self, launch_if_missing: bool = True) -> tuple[bool, str]:
+        return self.ensure_target_ready(launch_if_missing=launch_if_missing)
+
+    def start(self, start_paused: bool = False) -> None:
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+        if start_paused:
+            self._pause_event.set()
+            self.is_paused = True
+        else:
+            self._pause_event.clear()
+            self.is_paused = False
+        self.is_running = True
+        self._thread = threading.Thread(target=self._loop, name="WatcherEngineThread", daemon=True)
+        self._thread.start()
+
+    def pause(self) -> None:
+        self._pause_event.set()
+        self.is_paused = True
+        self._log("INFO", "Đã tạm dừng canh quota.")
+        self._status("PAUSED", "Đã tạm dừng", "Bấm 'Bật canh' để tiếp tục theo dõi")
+
+    def resume(self) -> None:
+        self._pause_event.clear()
+        self.is_paused = False
+        self._log("INFO", "Đã tiếp tục canh quota.")
+        self._status("WATCHING", "Đang canh quota", "Đang quét định kỳ...")
+
+    def toggle_pause(self) -> bool:
+        if self._pause_event.is_set():
+            self.resume()
+            return False
+        self.pause()
+        return True
+
+    def trigger_scan_now(self) -> None:
+        self._scan_now_event.set()
+
+    def trigger_send_now(self) -> None:
+        self._send_now_event.set()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=4.0)
+        self.keep_awake.disable()
+        self.is_running = False
+
+    def _sleep_interruptible(self, seconds: float, break_on_pause: bool = False) -> str:
+        end_t = time.monotonic() + max(0.0, seconds)
+        while time.monotonic() < end_t:
+            if self._stop_event.is_set():
+                return "stop"
+            if self._send_now_event.is_set():
+                return "send_now"
+            if self._scan_now_event.is_set():
+                return "scan_now"
+            if break_on_pause and self._pause_event.is_set():
+                return "paused"
+            time.sleep(min(0.25, max(0.05, end_t - time.monotonic())))
+        return "timeout"
+
+    def _capture_zones_safe(
+        self,
+        ocr_backend: OCRBackend,
+        cfg: dict[str, Any],
+        prefer_mss: bool = True,
+        keep_display_held: bool = False,
+    ) -> ZoneSnapshot | None:
+        minimized = False
+        try:
+            self._wake_display_if_needed(cfg, "trước khi quét OCR")
+            if cfg.get("auto_minimize_before_ocr", True) and self.before_ocr_capture:
+                self.before_ocr_capture()
+                minimized = True
+                time.sleep(0.18)
+            win = find_codex_window(cfg)
+            if not win:
+                return None
+            return ocr_backend.capture_zones(win, prefer_mss=prefer_mss)
+        finally:
+            if minimized and self.after_ocr_capture:
+                self.after_ocr_capture()
+            if not keep_display_held:
+                self._release_display_if_allowed(cfg)
+
+    def _run_verify_until_success(
+        self,
+        ocr_backend: OCRBackend,
+        reset_label: str,
+        wake_label: str,
+        manual_trigger: bool = False,
+    ) -> bool:
+        cfg = self._get_cfg()
+        retry_interval = max(5, int(cfg.get("retry_unlock_interval_seconds", 30)))
+        max_wait_min = max(1, int(cfg.get("max_unlock_wait_minutes", 45)))
+        verify_wait = max(3, int(cfg.get("verify_wait_seconds", 9)))
+        prompt = str(cfg.get("resume_prompt", DEFAULT_CONFIG["resume_prompt"]))
+        _, _, placeholders, _ = resolve_target_config(cfg)
+        target_app = str(cfg.get("target_app") or "Codex")
+
+        deadline = time.monotonic() + (max_wait_min * 60)
+        attempt = 0
+
+        try:
+            while not self._stop_event.is_set():
+                if not manual_trigger and self._pause_event.is_set():
+                    return False
+                if time.monotonic() > deadline:
+                    self._log(
+                        "WARNING",
+                        f"Hết thời gian chờ mở khóa tối đa ({max_wait_min} phút) mà chưa gửi thành công.",
+                    )
+                    self.history.add_record(
+                        target_app=target_app,
+                        reset_time=reset_label,
+                        wake_time=wake_label,
+                        attempts=attempt,
+                        status="TIMEOUT",
+                        note=f"Quá {max_wait_min} phút chưa xác nhận được mở khóa",
+                    )
+                    if self.on_history_update:
+                        self.on_history_update()
+                    return False
+
+                attempt += 1
+                self._status(
+                    "UNLOCKING",
+                    "Đang chờ mở khóa & gửi lệnh",
+                    f"Chu kỳ kiểm tra #{attempt} (mỗi {retry_interval}s, tối đa {max_wait_min}p)",
+                    None,
+                )
+
+                self._wake_display_if_needed(cfg, f"kiểm tra mở khóa #{attempt}")
+
+                # Bước A: Focus cửa sổ và chụp OCR kiểm tra thẻ nổi vùng dưới
+                win = find_codex_window(cfg)
+                if not win:
+                    self._log("WARNING", f"Không tìm thấy cửa sổ {target_app}. Thử lại sau {retry_interval}s...")
+                    self._release_display_if_allowed(cfg)
+                    self._sleep_interruptible(retry_interval, break_on_pause=not manual_trigger)
+                    continue
+
+                activate_window(win.hwnd)
+                target_chat = str(cfg.get("target_chat_name") or "").strip()
+                if target_chat:
+                    ok_chat, chat_msg = ocr_backend.ensure_target_chat_selected(win, target_chat)
+                    self._log("INFO" if ok_chat else "WARNING", chat_msg)
+                    if not ok_chat:
+                        self._release_display_if_allowed(cfg)
+                        self._sleep_interruptible(retry_interval, break_on_pause=not manual_trigger)
+                        continue
+
+                pre = self._capture_zones_safe(ocr_backend, cfg, prefer_mss=True, keep_display_held=True)
+                if not pre:
+                    self._log("WARNING", f"Không chụp được vùng OCR. Thử lại sau {retry_interval}s...")
+                    self._release_display_if_allowed(cfg)
+                    self._sleep_interruptible(retry_interval, break_on_pause=not manual_trigger)
+                    continue
+
+                locked, lock_reason = is_quota_locked(pre.banner_text, cfg)
+                if locked:
+                    self._log(
+                        "INFO",
+                        f"[Bước A - Lần #{attempt}] {target_app} chưa mở quota ({lock_reason}), thử lại sau {retry_interval}s...",
+                    )
+                    self._release_display_if_allowed(cfg)
+                    self._sleep_interruptible(retry_interval, break_on_pause=not manual_trigger)
+                    continue
+
+                # Bước B: Đã mở khóa -> Gửi prompt
+                self._log("INFO", f"[Bước B - Lần #{attempt}] Không còn thẻ khóa -> đang dán & gửi prompt...")
+                if self.dry_run:
+                    self._log("INFO", f"[DRY-RUN] Giả lập gửi prompt '{prompt}' thành công.")
+                    self.success_count += 1
+                    self.history.add_record(target_app, reset_label, wake_label, attempt, "DRY-RUN", prompt)
+                    if self.on_history_update:
+                        self.on_history_update()
+                    return True
+
+                ocr_backend.send_prompt_safe(prompt, placeholders)
+
+                # Bước C: Chờ 8-10s rồi chụp OCR lại để xác nhận thực sự đã gửi
+                self._log("INFO", f"[Bước C - Lần #{attempt}] Chờ {verify_wait}s để xác nhận tin nhắn đã gửi...")
+                sig = self._sleep_interruptible(verify_wait, break_on_pause=False)
+                if sig == "stop":
+                    return False
+
+                win_after = find_codex_window(cfg)
+                if win_after:
+                    activate_window(win_after.hwnd)
+                post = self._capture_zones_safe(ocr_backend, cfg, prefer_mss=True, keep_display_held=True)
+                if not post:
+                    self._log("WARNING", f"[Bước C] Không chụp được ảnh sau gửi. Thử lại sau {retry_interval}s...")
+                    self._release_display_if_allowed(cfg)
+                    self._sleep_interruptible(retry_interval, break_on_pause=not manual_trigger)
+                    continue
+
+                vr = evaluate_send_verification(pre, post, prompt, cfg)
+                if vr.verified:
+                    self.success_count += 1
+                    self._log(
+                        "INFO",
+                        f"[THÀNH CÔNG #{self.success_count}] Đã xác nhận gửi tiếp tục thành công (sau {attempt} lần kiểm tra)!",
+                    )
+                    self.history.add_record(
+                        target_app=target_app,
+                        reset_time=reset_label,
+                        wake_time=wake_label,
+                        attempts=attempt,
+                        status="THÀNH CÔNG",
+                        note=prompt,
+                    )
+                    if self.on_history_update:
+                        self.on_history_update()
+                    self._notify(
+                        "Đã gửi tiếp tục thành công!",
+                        f"Phiên #{self.success_count} ({target_app}) đã tiếp tục công việc.",
+                        "success",
+                    )
+                    return True
+
+                self._log(
+                    "WARNING",
+                    f"[Bước C - Chưa đạt] {vr.detail}. Thử lại sau {retry_interval}s...",
+                )
+                self._release_display_if_allowed(cfg)
+                self._sleep_interruptible(retry_interval, break_on_pause=not manual_trigger)
+
+            return False
+        finally:
+            self._release_display_if_allowed(cfg)
+
+    def _run_immediate_scan(self, ocr_backend: OCRBackend) -> None:
+        cfg = self._get_cfg()
+        self._log("INFO", "Đang quét OCR tức thì trên cửa sổ mục tiêu...")
+        snap = self._capture_zones_safe(ocr_backend, cfg, prefer_mss=False)
+        if not snap:
+            self._log("WARNING", "Không tìm thấy hoặc không chụp được cửa sổ mục tiêu.")
+            return
+        lines = [ln for ln in snap.banner_text.splitlines() if ln.strip()]
+        self._log(
+            "INFO",
+            f"Quét OCR xong ({snap.capture_source}): {len(lines)} dòng vùng thẻ nổi/nhập liệu.",
+        )
+        for ln in lines[:12]:
+            self._log("INFO", f"  OCR> {ln}")
+        notice = parse_quota_notice(snap.banner_text, cfg, resume_prompt=None)
+        if notice and notice.hour is not None and notice.minute is not None:
+            buf_s = int(cfg.get("buffer_seconds", 90))
+            reset_dt, wake_dt = compute_wake_time(notice.hour, notice.minute, datetime.datetime.now(), buf_s)
+            self._log(
+                "INFO",
+                f"Phát hiện quota ({notice.matched_keyword}): hồi {reset_dt.strftime('%H:%M')} -> dự kiến chạy {wake_dt.strftime('%H:%M:%S')}.",
+            )
+        else:
+            locked, reason = is_quota_locked(snap.banner_text, cfg)
+            if locked:
+                self._log("INFO", f"Phát hiện trạng thái khóa quota: {reason}")
+            else:
+                self._log("INFO", "Không thấy thẻ báo hết quota ở vùng nửa dưới cửa sổ.")
+
+    def _loop(self) -> None:
+        ocr_backend = OCRBackend(self._get_cfg(), self.logger)
+        self._apply_keep_awake()
+
+        init_cfg = self._get_cfg()
+        if init_cfg.get("auto_open_codex_on_startup", True) and not self._pause_event.is_set():
+            app_name = str(init_cfg.get("target_app") or "Codex")
+            self._status("STARTING", f"Đang mở {app_name}...", "Tự động khôi phục / khởi chạy cửa sổ mục tiêu", None)
+            ok, msg = self.ensure_target_ready(launch_if_missing=True)
+            self._log("INFO" if ok else "WARNING", msg)
+            target_chat = str(init_cfg.get("target_chat_name") or "").strip()
+            if ok and target_chat:
+                win = find_codex_window(init_cfg)
+                if win:
+                    ok_chat, chat_msg = ocr_backend.ensure_target_chat_selected(win, target_chat)
+                    self._log("INFO" if ok_chat else "WARNING", chat_msg)
+
+        self._status("WATCHING", "Đang canh quota", "Khởi động bộ quét OCR...", None)
+
+        last_handled_hm: tuple[int, int] | None = None
+        last_handled_at: datetime.datetime | None = None
+        banner_cleared_since_action = True
+
+        try:
+            while not self._stop_event.is_set():
+                cfg = self._get_cfg()
+                ocr_backend.config = cfg
+                self._apply_keep_awake()
+
+                if self._send_now_event.is_set():
+                    self._send_now_event.clear()
+                    self._log("INFO", "Người dùng bấm [Thử gửi lệnh ngay]...")
+                    self._run_verify_until_success(
+                        ocr_backend,
+                        reset_label="Thủ công",
+                        wake_label=datetime.datetime.now().strftime("%H:%M:%S"),
+                        manual_trigger=True,
+                    )
+                    if self._pause_event.is_set():
+                        self._status("PAUSED", "Đã tạm dừng", "Bấm 'Bật canh' để tiếp tục theo dõi", None)
+                    else:
+                        self._status("WATCHING", "Đang canh quota", "Đã quay lại canh bình thường", None)
+                    continue
+
+                if self._scan_now_event.is_set():
+                    self._scan_now_event.clear()
+                    self._run_immediate_scan(ocr_backend)
+                    continue
+
+                if self._pause_event.is_set():
+                    self._status("PAUSED", "Đã tạm dừng", "Bấm 'Bật canh' để tiếp tục theo dõi", None)
+                    self._sleep_interruptible(0.5)
+                    continue
+
+                poll_interval = max(3, int(cfg.get("poll_interval_seconds", 15)))
+                buffer_seconds = max(0, int(cfg.get("buffer_seconds", 90)))
+                max_retries = int(cfg.get("max_retries", 10))
+                stale_ignore_min = max(1, int(cfg.get("stale_banner_ignore_minutes", 15)))
+                fallback_wait_min = max(1, int(cfg.get("fallback_wait_minutes", 5)))
+                cooldown = max(3, int(cfg.get("post_action_cooldown_seconds", 15)))
+
+                snap = self._capture_zones_safe(ocr_backend, cfg, prefer_mss=False)
+                if not snap:
+                    app_name = str(cfg.get("target_app") or "Codex")
+                    self._status("WAITING_WINDOW", f"Chưa thấy {app_name}", "Đang chờ cửa sổ mở...", None)
+                    self._sleep_interruptible(poll_interval, break_on_pause=True)
+                    continue
+
+                # Chỉ phát hiện quota trên vùng thẻ nổi nửa dưới để tránh đọc nhầm lịch sử phía trên
+                notice = parse_quota_notice(snap.banner_text, cfg, resume_prompt=None)
+                if not notice:
+                    banner_cleared_since_action = True
+                    self._status(
+                        "WATCHING",
+                        "Đang canh quota",
+                        f"Quét {snap.capture_source} • Chưa thấy hết quota",
+                        None,
+                    )
+                    self._sleep_interruptible(poll_interval, break_on_pause=True)
+                    continue
+
+                now = datetime.datetime.now()
+                if (
+                    not banner_cleared_since_action
+                    and notice.hour is not None
+                    and notice.minute is not None
+                    and last_handled_hm == (notice.hour, notice.minute)
+                    and last_handled_at is not None
+                    and (now - last_handled_at).total_seconds() < stale_ignore_min * 60
+                ):
+                    self._sleep_interruptible(poll_interval, break_on_pause=True)
+                    continue
+
+                if notice.hour is not None and notice.minute is not None:
+                    reset_dt, wake_dt = compute_wake_time(notice.hour, notice.minute, now, buffer_seconds=buffer_seconds)
+                    reset_str = reset_dt.strftime("%H:%M")
+                    wake_str = wake_dt.strftime("%H:%M:%S")
+                    self._log(
+                        "INFO",
+                        f"PHÁT HIỆN HẾT QUOTA ({notice.matched_keyword}) -> Giờ hồi: {reset_str} | Hẹn chạy (+{buffer_seconds}s): {wake_str}",
+                    )
+                else:
+                    wake_dt = now + datetime.timedelta(minutes=fallback_wait_min) + datetime.timedelta(seconds=buffer_seconds)
+                    reset_str = f"+{fallback_wait_min}p"
+                    wake_str = wake_dt.strftime("%H:%M:%S")
+                    self._log(
+                        "INFO",
+                        f"PHÁT HIỆN HẾT QUOTA ({notice.matched_keyword}) không rõ HH:MM -> Chờ đến {wake_str}.",
+                    )
+
+                self._notify(
+                    "Phát hiện hết quota!",
+                    f"Giờ hồi: {reset_str} • Tự gửi tiếp lúc {wake_str}",
+                    "quota",
+                )
+
+                # Đếm ngược tới wake_dt (cho phép màn hình tắt nếu đã bật tùy chọn, và đánh thức trước 30s)
+                self._release_display_if_allowed(cfg)
+                wake_before_s = max(5.0, float(cfg.get("wake_display_before_reset_seconds", 30)))
+                woke_before_reset = False
+                while not self._stop_event.is_set():
+                    if self._pause_event.is_set() or self._send_now_event.is_set():
+                        break
+                    if self._scan_now_event.is_set():
+                        self._scan_now_event.clear()
+                        self._run_immediate_scan(ocr_backend)
+                    rem = (wake_dt - datetime.datetime.now()).total_seconds()
+                    if rem <= 0:
+                        break
+                    if (
+                        cfg.get("allow_display_off_while_waiting", True)
+                        and not woke_before_reset
+                        and rem <= wake_before_s
+                    ):
+                        woke_before_reset = True
+                        self._wake_display_if_needed(cfg, f"trước giờ hồi quota {int(wake_before_s)}s")
+                    self._apply_keep_awake(force_display_on=woke_before_reset)
+                    self._status(
+                        "COUNTDOWN",
+                        "Đang đếm ngược hồi quota",
+                        f"Hồi lúc {reset_str} • Bắt đầu kiểm tra lúc {wake_str}",
+                        wake_dt,
+                    )
+                    self._sleep_interruptible(min(1.0, rem), break_on_pause=True)
+
+                if self._stop_event.is_set():
+                    break
+                if self._pause_event.is_set():
+                    continue
+                if self._send_now_event.is_set():
+                    continue
+
+                # Đếm ngược về 0 -> Vào chu kỳ Verify-until-Success
+                ok = self._run_verify_until_success(ocr_backend, reset_str, wake_str, manual_trigger=False)
+                if ok:
+                    last_handled_hm = (notice.hour, notice.minute) if notice.hour is not None and notice.minute is not None else None
+                    last_handled_at = datetime.datetime.now()
+                    banner_cleared_since_action = False
+                    if max_retries > 0 and self.success_count >= max_retries:
+                        self._log("INFO", f"Đã hoàn thành giới hạn {max_retries} phiên. Chuyển sang Tạm dừng.")
+                        self.pause()
+                        continue
+                self._sleep_interruptible(cooldown, break_on_pause=True)
+        finally:
+            self.keep_awake.disable()
+            ocr_backend.close()
+            self.is_running = False
+            self._log("INFO", "WatcherEngine đã dừng và tắt chống Sleep.")
+
+
+def countdown_until(
+    wake_dt: datetime.datetime,
+    keep_awake: KeepAwake,
+    keep_display: bool,
+    logger: logging.Logger,
+) -> None:
+    """Display a live single-line countdown until wake_dt while preventing sleep."""
+    last_refresh = 0.0
+    while True:
+        now = datetime.datetime.now()
+        remaining = (wake_dt - now).total_seconds()
+        if remaining <= 0:
+            break
+        if time.monotonic() - last_refresh >= 30.0:
+            keep_awake.enable(keep_display=keep_display)
+            last_refresh = time.monotonic()
+        hrs = int(remaining // 3600)
+        mins = int((remaining % 3600) // 60)
+        secs = int(remaining % 60)
+        print(
+            f"\r[Đang đếm ngược] Còn {hrs:02d}:{mins:02d}:{secs:02d} -> mở khóa lúc {wake_dt.strftime('%H:%M:%S')} (giữ máy thức)   ",
+            end="",
+            flush=True,
+        )
+        time.sleep(min(1.0, remaining))
+    print("", flush=True)
+    logger.info("Đã đến mốc hồi quota + buffer (%s).", wake_dt.strftime("%Y-%m-%d %H:%M:%S"))
+
+
+def perform_resume_action(backend: BaseBackend, config: dict[str, Any], logger: logging.Logger, dry_run: bool) -> bool:
+    """Try clicking a Retry/Continue button first; otherwise type resume_prompt into input."""
+    retry_labels = config.get("retry_button_labels", DEFAULT_CONFIG["retry_button_labels"])
+    placeholders = config.get("input_placeholders", DEFAULT_CONFIG["input_placeholders"])
+    prompt = config.get("resume_prompt", DEFAULT_CONFIG["resume_prompt"])
+
+    if dry_run:
+        logger.info("[DRY-RUN] Sẽ tìm nút %s; nếu không có sẽ nhập prompt '%s'.", retry_labels, prompt)
+        return True
+
+    clicked = backend.click_retry_button(retry_labels)
+    if clicked:
+        logger.info("Đã bấm nút khôi phục: '%s'.", clicked)
+        return True
+
+    logger.info("Không thấy nút Thử lại/Tiếp tục -> nhập prompt vào ô chat...")
+    sent = backend.send_prompt(prompt, placeholders)
+    if sent:
+        logger.info("Đã gửi prompt tiếp tục thành công: '%s'.", prompt)
+        return True
+
+    logger.warning("Không gửi được prompt qua backend '%s'.", backend.name)
+    return False
+
+
+def run_dump_uia(config: dict[str, Any], logger: logging.Logger) -> int:
+    """Dump all deep UIA text nodes from Codex window and diagnose whether quota text is exposed."""
+    uia = UIABackend(config, logger)
+    try:
+        win, details, full_text = uia.dump_all_text()
+        if not win:
+            log_desktop_diagnostic(config, logger)
+            return 2
+
+        logger.info(
+            "UIA dump cửa sổ '%s' (HWND=%s, PID=%s): %d node có text, tổng %d ký tự.",
+            win.title,
+            win.hwnd,
+            win.pid,
+            len(details),
+            len(full_text),
+        )
+        print("\n=== TOÀN BỘ TEXT UIA ĐỌC ĐƯỢC (KHÔNG GIỚI HẠN DEPTH) ===")
+        for idx, (depth, ctype, txt) in enumerate(details, start=1):
+            print(f"  [{idx:03d}] depth={depth:02d} {ctype}: {txt}")
+        print("=== HẾT UIA DUMP ===\n")
+
+        norm = normalize_text(full_text)
+        notice = parse_quota_notice(full_text, config, resume_prompt=config.get("resume_prompt"))
+        has_quota_hint = bool(notice) or ("het luot su dung" in norm) or ("03:53" in norm)
+        if has_quota_hint:
+            logger.info("KẾT LUẬN UIA: Có nhìn thấy nội dung thông báo quota bên trong UIA tree.")
+        else:
+            logger.warning(
+                "KẾT LUẬN UIA: KHÔNG thấy 'hết lượt sử dụng' hay mốc giờ quota trong UIA tree -> UIA chỉ đọc được vỏ app/sidebar, cần dùng OCR (Cách 3)!"
+            )
+        return 0
+    finally:
+        uia.close()
+
+
+def run_test_read(config: dict[str, Any], logger: logging.Logger, forced_backend: str | None) -> int:
+    """Probe backend, print ALL extracted text from Codex window, detect quota & UI targets."""
+    backend = select_backend(config, logger, forced=forced_backend)
+    if not backend:
+        log_desktop_diagnostic(config, logger)
+        return 2
+
+    try:
+        text = backend.read_text()
+        lines = [line for line in text.splitlines() if line.strip()]
+        ocr_ref = backend.ocr if isinstance(backend, HybridBackend) else (backend if isinstance(backend, OCRBackend) else None)
+        src_note = f", nguồn={ocr_ref.last_capture_source}" if ocr_ref and ocr_ref.last_capture_source else ""
+        logger.info("Đọc thành công qua '%s'%s: %d dòng, %d ký tự.", backend.name.upper(), src_note, len(lines), len(text))
+
+        print("\n=== TOÀN BỘ TEXT ĐỌC ĐƯỢC TỪ CODEX ===")
+        print("\n".join(lines) if lines else "(Trống)")
+        print("=== HẾT TEXT ===\n")
+
+        if ocr_ref and ocr_ref.last_boxes:
+            retry_boxes = ocr_ref.find_matching_boxes(
+                ocr_ref.last_boxes, config.get("retry_button_labels", DEFAULT_CONFIG["retry_button_labels"]), exact_short=True
+            )
+            input_boxes = ocr_ref.find_matching_boxes(
+                ocr_ref.last_boxes, config.get("input_placeholders", DEFAULT_CONFIG["input_placeholders"]), exact_short=False
+            )
+            if retry_boxes:
+                rb = max(retry_boxes, key=lambda b: b.top_screen)
+                logger.info("Tìm thấy nút khôi phục (OCR): '%s' tại (%d, %d).", rb.text, rb.cx_screen, rb.cy_screen)
+            else:
+                logger.info("Không thấy nút Thử lại/Tiếp tục trong OCR -> sẽ dùng ô nhập liệu.")
+            if input_boxes:
+                ib = max(input_boxes, key=lambda b: b.top_screen)
+                logger.info("Tìm thấy ô nhập liệu (OCR): '%s' tại (%d, %d).", ib.text, ib.cx_screen, ib.cy_screen)
+
+        notice = parse_quota_notice(text, config, resume_prompt=config.get("resume_prompt"))
+        if notice:
+            logger.info(
+                "PHÁT HIỆN HẾT QUOTA: keyword='%s', raw_time='%s', parsed=%s:%s",
+                notice.matched_keyword,
+                notice.raw_time_str,
+                f"{notice.hour:02d}" if notice.hour is not None else "None",
+                f"{notice.minute:02d}" if notice.minute is not None else "None",
+            )
+            if notice.hour is not None and notice.minute is not None:
+                buffer_s = int(config.get("buffer_seconds", 90))
+                reset_dt, wake_dt = compute_wake_time(
+                    notice.hour,
+                    notice.minute,
+                    datetime.datetime.now(),
+                    buffer_s,
+                )
+                logger.info(
+                    "Bắt đúng giờ hồi=%s | Hẹn giờ chạy tiếp (+%ds buffer)=%s",
+                    reset_dt.strftime("%Y-%m-%d %H:%M:%S"),
+                    buffer_s,
+                    wake_dt.strftime("%Y-%m-%d %H:%M:%S"),
+                )
+        else:
+            logger.info("Hiện tại không thấy thông báo hết quota trong cửa sổ Codex.")
+        return 0
+    finally:
+        backend.close()
+
+
+def run_watch_loop(config: dict[str, Any], logger: logging.Logger, forced_backend: str | None, dry_run: bool) -> int:
+    """Main monitoring loop: scan every poll_interval_seconds, countdown on quota, resume, repeat."""
+    backend = select_backend(config, logger, forced=forced_backend)
+    if not backend:
+        log_desktop_diagnostic(config, logger)
+        return 2
+
+    poll_interval = max(3, int(config.get("poll_interval_seconds", 15)))
+    buffer_seconds = max(0, int(config.get("buffer_seconds", 90)))
+    max_retries = int(config.get("max_retries", 10))
+    cooldown = max(3, int(config.get("post_action_cooldown_seconds", 15)))
+    stale_ignore_min = max(1, int(config.get("stale_banner_ignore_minutes", 15)))
+    fallback_wait_min = max(1, int(config.get("fallback_wait_minutes", 5)))
+    keep_display = bool(config.get("keep_display_on", True))
+    resume_prompt = str(config.get("resume_prompt", DEFAULT_CONFIG["resume_prompt"]))
+
+    keep_awake = KeepAwake()
+    res_awake = keep_awake.enable(keep_display=keep_display)
+    logger.info(
+        "Bật chống Sleep Windows (SetThreadExecutionState=%s, keep_display=%s). Quét mỗi %ds, buffer +%ds, max_retries=%s.",
+        hex(res_awake),
+        keep_display,
+        poll_interval,
+        buffer_seconds,
+        max_retries if max_retries > 0 else "không giới hạn",
+    )
+
+    resume_count = 0
+    last_handled_hm: tuple[int, int] | None = None
+    last_handled_at: datetime.datetime | None = None
+    banner_cleared_since_action = True
+    uia_empty_streak = 0
+    min_uia_chars = int(config.get("uia_min_text_chars", 50))
+    allow_auto_fallback = (forced_backend or config.get("backend") or "auto").lower() == "auto"
+
+    try:
+        while True:
+            keep_awake.enable(keep_display=keep_display)
+            try:
+                text = backend.read_text()
+            except Exception as e:
+                logger.warning("Lỗi khi đọc bằng '%s': %s. Thử chọn lại backend...", backend.name, e)
+                backend.close()
+                backend = select_backend(config, logger, forced=forced_backend)
+                if not backend:
+                    log_desktop_diagnostic(config, logger)
+                    time.sleep(poll_interval)
+                    continue
+                text = backend.read_text()
+
+            if backend.name == "uia" and allow_auto_fallback:
+                if len(text.strip()) <= min_uia_chars:
+                    uia_empty_streak += 1
+                    if uia_empty_streak >= 2:
+                        logger.warning(
+                            "UIA chỉ đọc được %d ký tự trong %d lần quét liên tiếp -> tự chuyển sang CDP/OCR.",
+                            len(text.strip()),
+                            uia_empty_streak,
+                        )
+                        fallback_backend = select_backend(config, logger, forced=None, exclude={"uia"})
+                        if fallback_backend:
+                            backend.close()
+                            backend = fallback_backend
+                            uia_empty_streak = 0
+                            text = backend.read_text()
+                else:
+                    uia_empty_streak = 0
+
+            notice = parse_quota_notice(text, config, resume_prompt=resume_prompt)
+            if not notice:
+                banner_cleared_since_action = True
+                logger.info("Đang theo dõi (%s) - chưa thấy thông báo hết quota.", backend.name.upper())
+                time.sleep(poll_interval)
+                continue
+
+            now = datetime.datetime.now()
+            if (
+                not banner_cleared_since_action
+                and notice.hour is not None
+                and notice.minute is not None
+                and last_handled_hm == (notice.hour, notice.minute)
+                and last_handled_at is not None
+                and (now - last_handled_at).total_seconds() < stale_ignore_min * 60
+            ):
+                logger.info(
+                    "Bỏ qua banner cũ %02d:%02d (chưa biến mất sau lần resume vừa rồi).",
+                    notice.hour,
+                    notice.minute,
+                )
+                time.sleep(poll_interval)
+                continue
+
+            if notice.hour is not None and notice.minute is not None:
+                reset_dt, wake_dt = compute_wake_time(notice.hour, notice.minute, now, buffer_seconds=buffer_seconds)
+                logger.info(
+                    "PHÁT HIỆN HẾT QUOTA (%s) -> Giờ hồi: %s | Giờ chạy (+%ds): %s",
+                    notice.matched_keyword,
+                    reset_dt.strftime("%Y-%m-%d %H:%M:%S"),
+                    buffer_seconds,
+                    wake_dt.strftime("%Y-%m-%d %H:%M:%S"),
+                )
+            else:
+                wake_dt = now + datetime.timedelta(minutes=fallback_wait_min) + datetime.timedelta(seconds=buffer_seconds)
+                logger.info(
+                    "PHÁT HIỆN HẾT QUOTA (%s) nhưng không rõ HH:MM -> Chờ dự phòng %d phút +%ds đến %s.",
+                    notice.matched_keyword,
+                    fallback_wait_min,
+                    buffer_seconds,
+                    wake_dt.strftime("%Y-%m-%d %H:%M:%S"),
+                )
+
+            countdown_until(wake_dt, keep_awake, keep_display, logger)
+            ok = perform_resume_action(backend, config, logger, dry_run=dry_run)
+            if ok:
+                resume_count += 1
+                last_handled_hm = (notice.hour, notice.minute) if notice.hour is not None and notice.minute is not None else None
+                last_handled_at = datetime.datetime.now()
+                banner_cleared_since_action = False
+                logger.info("Hoàn tất lần tự tiếp tục #%d/%s.", resume_count, max_retries if max_retries > 0 else "∞")
+                if max_retries > 0 and resume_count >= max_retries:
+                    logger.info("Đã đạt giới hạn max_retries=%d. Dừng watcher.", max_retries)
+                    return 0
+            time.sleep(cooldown)
+    except KeyboardInterrupt:
+        logger.info("Người dùng nhấn Ctrl+C. Đang dừng watcher...")
+        return 0
+    finally:
+        keep_awake.disable()
+        backend.close()
+        logger.info("Đã tắt chế độ giữ máy thức và giải phóng tài nguyên.")
+
+
+def main(argv: list[str] | None = None) -> int:
+    init_dpi_awareness()
+    parser = argparse.ArgumentParser(description="Tự động canh hồi quota cho Codex Desktop trên Windows.")
+    parser.add_argument("--config", default=str(DEFAULT_CONFIG_PATH), help="Đường dẫn file config.json")
+    parser.add_argument(
+        "--mode",
+        "--backend",
+        dest="mode",
+        choices=["ocr", "hybrid", "auto", "uia", "cdp"],
+        help="Ép chọn chế độ/backend (mặc định đọc từ config.json)",
+    )
+    parser.add_argument("--test-once", "--test-read", dest="test_once", action="store_true", help="Quét thử 1 lần rồi thoát")
+    parser.add_argument("--dump-uia", action="store_true", help="In toàn bộ cây text UIA không giới hạn depth để chẩn đoán")
+    parser.add_argument("--dry-run", action="store_true", help="Canh và đếm ngược nhưng không click/gửi phím thật")
+    args = parser.parse_args(argv)
+
+    config = load_config(Path(args.config))
+    logger = setup_logging(config.get("log_file"))
+
+    if args.dump_uia:
+        return run_dump_uia(config, logger)
+    if args.test_once:
+        return run_test_read(config, logger, args.mode)
+    return run_watch_loop(config, logger, args.mode, args.dry_run)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,10 @@
+*.log
+__pycache__/
+*.pyc
+.env*
+*.session
+*.session-journal
+logs/
+config.json
+history.json
+
