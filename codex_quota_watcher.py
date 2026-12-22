@@ -13,6 +13,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import sqlite3
 import sys
 import threading
 import time
@@ -54,13 +55,18 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "post_action_cooldown_seconds": 15,
     "stale_banner_ignore_minutes": 15,
     "fallback_wait_minutes": 5,
-    "ocr_banner_zone_ratio": 0.48,
+    "ocr_banner_zone_ratio": 0.52,
+    "ocr_check_center_modal": True,
     "ocr_input_zone_ratio": 0.22,
     "ocr_chat_zone_top_ratio": 0.25,
     "ocr_banner_only_for_quota": True,
     "ocr_scan_bottom_ratio": 0.55,
     "uia_min_text_chars": 50,
     "ocr_use_printwindow": True,
+    "enable_local_quota_telemetry": True,
+    "low_quota_threshold_percent": 5,
+    "auto_click_retry_on_app_lock": True,
+    "codex_state_dir": "",
     "minimize_to_tray": True,
     "prevent_sleep": True,
     "allow_display_off_while_waiting": True,
@@ -79,6 +85,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "retry_button_labels": [
         "Thử lại",
         "Tiếp tục",
+        "Tiếp tục tác vụ",
         "Retry",
         "Continue",
         "Try again",
@@ -86,6 +93,17 @@ DEFAULT_CONFIG: dict[str, Any] = {
     ],
     "input_placeholders": [
         "Làm việc với Codex",
+        "Làm việc với ChatGPT",
+        "Yêu cầu thay đổi tiếp theo",
+        "Yêu cầu những thay đổi tiếp theo",
+        "Hỏi Codex bất cứ điều gì",
+        "Hỏi ChatGPT bất cứ điều gì",
+        "Hỏi ChatGPT",
+        "Hỏi gì cũng được",
+        "Yêu cầu Codex làm bất cứ điều gì",
+        "Giao việc cho ChatGPT Work",
+        "Ask for follow-up changes",
+        "Work with ChatGPT",
         "Work with Codex",
         "Ask Codex",
         "Ask anything",
@@ -98,18 +116,45 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "reset usage",
         "hết lượt sử dụng",
         "het ludt su dung",
+        "hết hạn mức sử dụng",
+        "het han muc su dung",
+        "dùng hết mức sử dụng",
+        "dung het muc su dung",
+        "dùng hết hạn mức",
+        "dung het han muc",
+        "thêm mức sử dụng",
+        "yêu cầu tăng mức sử dụng",
+        "dùng lượt đặt lại",
+        "đặt lại giới hạn sử dụng",
+        "nhận thêm lượt sử dụng",
+        "nâng cấp gói",
+        "thêm credit",
+        "chờ đến",
+        "đợi đến",
+        "cho den",
         "hạn mức của bạn",
         "giới hạn mức sử dụng",
         "usage limit",
         "rate limit",
+        "out of usage",
+        "add credits",
+        "use reset",
         "upgrade to continue",
     ],
     "quota_keywords": [
         "hạn mức của bạn",
         "hạn mức sử dụng",
+        "hết hạn mức sử dụng",
+        "het han muc su dung",
+        "dùng hết mức sử dụng",
+        "dung het muc su dung",
+        "dùng hết hạn mức",
+        "dung het han muc",
         "được đặt lại vào",
         "sẽ được đặt lại vào",
         "đặt lại vào lúc",
+        "đặt lại sau",
+        "thử lại sau",
         "đạt giới hạn sử dụng",
         "đạt đến giới hạn sử dụng",
         "hết lượt sử dụng",
@@ -117,14 +162,21 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "het ludt su dung",
         "giới hạn sử dụng",
         "hết giới hạn sử dụng",
+        "chờ đến",
+        "đợi đến",
+        "cho den",
         "đặt lại vào",
         "đặt lại lúc",
         "thử lại vào",
         "thử lại lúc",
         "usage limit",
         "rate limit",
+        "out of usage",
+        "exhausted",
         "try again at",
+        "try again in",
         "resets at",
+        "resets in",
         "hit your limit",
         "reached your limit",
     ],
@@ -194,6 +246,7 @@ class QuotaNotice:
     minute: int | None
     snippet: str
     match_pos: int
+    relative_seconds: int | None = None
 
 
 @dataclass
@@ -293,12 +346,76 @@ def compact_text(text: str) -> str:
     return re.sub(r"\s+", "", normalize_text(text))
 
 
+RESET_COMPLETED_PHRASES = (
+    "gioi han su dung da duoc dat lai",
+    "gioi han su dung da dat lai",
+    "da dat lai gioi han su dung",
+    "usage limits reset",
+    "usage limit has been reset",
+    "bay gio ban co the tiep tuc tac vu",
+)
+
+MODAL_LOCK_PHRASES = (
+    "het han muc su dung",
+    "cho den",
+    "doi den",
+    "dung luot dat lai",
+    "dat lai han muc",
+    "dung het muc su dung",
+    "dung het han muc",
+    "dat gioi han su dung",
+    "het luot su dung",
+    "out of usage",
+    "use reset",
+    "rate limit",
+)
+
+
+def is_reset_completed_message(text: str) -> bool:
+    """Return True if a line announces that quota has already been reset/unlocked."""
+    norm = normalize_text(text)
+    comp = compact_text(text)
+    if not norm:
+        return False
+    for phrase in RESET_COMPLETED_PHRASES:
+        if phrase in norm or phrase.replace(" ", "") in comp:
+            return True
+    return False
+
+
+def _filter_reset_completed_lines(text: str) -> str:
+    if not text:
+        return ""
+    kept = [ln for ln in text.splitlines() if not is_reset_completed_message(ln)]
+    return "\n".join(kept)
+
+
 TIME_ANCHORED_RE = re.compile(
-    r"(?:dat\s*lai|thu[r]?\s*lai|reset[s]?|try\s*again|available(?:\s*again)?|tiep\s*tuc)"
-    r"\s*(?:vao|luc|sau|at|by|around)?\s*(?:luc\s*)?"
-    r"(\d{1,2})\s*[:h.]\s*(\d{2})\s*(am|pm|sa|ch)?(?=\D|$)"
+    r"(?:dat\s*lai|thu[r]?\s*lai|reset[s]?|try\s*again|available(?:\s*again)?|tiep\s*tuc|cho\s*den|doi\s*den|until)"
+    r"(?:[^\n\r]{0,28}?)"
+    r"(?<!\d)(\d{1,2})\s*[:h.]\s*(\d{2})\s*(am|pm|sa|ch)?(?=\D|$)"
 )
 TIME_GENERAL_RE = re.compile(r"(?<!\d)(\d{1,2})\s*[:h.]\s*(\d{2})\s*(am|pm|sa|ch)?(?=\D|$)")
+RELATIVE_DURATION_RE = re.compile(
+    r"(?:dat\s*lai\s*sau|thu[r]?\s*lai\s*sau|resets?\s*in|try\s*again\s*in)\s*"
+    r"(?:(\d+)\s*(?:ngay|day|days|d)\b[\s,]*)?"
+    r"(?:(\d+)\s*(?:gio|hour|hours|hr|hrs|h)\b[\s,]*)?"
+    r"(?:(\d+)\s*(?:phut|minute|minutes|min|mins|m)\b)?"
+)
+
+
+def _extract_relative_seconds_near(haystack: str, start: int, end: int) -> tuple[str | None, int | None]:
+    ctx_start = max(0, start - 30)
+    ctx_end = min(len(haystack), end + 120)
+    window = haystack[ctx_start:ctx_end]
+    for match in RELATIVE_DURATION_RE.finditer(window):
+        d = int(match.group(1) or 0)
+        h = int(match.group(2) or 0)
+        m = int(match.group(3) or 0)
+        total = d * 86400 + h * 3600 + m * 60
+        if 0 < total <= 7 * 86400:
+            return match.group(0).strip(), total
+    return None, None
 
 
 def _parse_hour_minute(hour_str: str, min_str: str, meridiem: str | None) -> tuple[int, int] | None:
@@ -360,6 +477,11 @@ def _collect_keyword_notices(
     out: list[QuotaNotice] = []
     for start, end, raw_kw in matches:
         raw_time, hour, minute = _extract_time_near(haystack, start, end)
+        rel_seconds: int | None = None
+        if hour is None and minute is None and not use_compact:
+            rel_str, rel_seconds = _extract_relative_seconds_near(haystack, start, end)
+            if rel_str and rel_seconds:
+                raw_time = rel_str
         snippet = haystack[max(0, start - 30) : min(len(haystack), end + 100)].strip()
         out.append(
             QuotaNotice(
@@ -369,6 +491,7 @@ def _collect_keyword_notices(
                 minute=minute,
                 snippet=snippet,
                 match_pos=start,
+                relative_seconds=rel_seconds,
             )
         )
     return out
@@ -379,11 +502,12 @@ def parse_quota_notice(
     config: dict[str, Any],
     resume_prompt: str | None = None,
 ) -> QuotaNotice | None:
-    """Detect the most recent quota-limit message and parse its reset HH:MM."""
-    norm = normalize_text(text)
+    """Detect the most recent quota-limit message and parse its reset HH:MM or relative duration."""
+    filtered = _filter_reset_completed_lines(text)
+    norm = normalize_text(filtered)
     if not norm:
         return None
-    compact = compact_text(text)
+    compact = compact_text(filtered)
     keywords = config.get("quota_keywords") or DEFAULT_CONFIG["quota_keywords"]
     norm_prompt = normalize_text(resume_prompt) if resume_prompt else ""
     compact_prompt = compact_text(resume_prompt) if resume_prompt else ""
@@ -397,7 +521,337 @@ def parse_quota_notice(
     timed = [n for n in all_notices if n.hour is not None and n.minute is not None]
     if timed:
         return timed[-1]
+    rel_timed = [n for n in all_notices if n.relative_seconds is not None and n.relative_seconds > 0]
+    if rel_timed:
+        return rel_timed[-1]
     return all_notices[-1]
+
+
+OPEN_IN_OTHER_APP_PHRASES = (
+    "dang mo trong ung dung khac",
+    "trong ung dung khac",
+    "trong ing dung khac",
+    "dong o do de tiep tuc",
+    "de tiep tuc o day",
+    "tao nhanh cuoc tro chuyen",
+    "open in another app",
+    "close it there",
+)
+
+
+def is_open_in_another_app(text: str) -> bool:
+    """Detect Codex's 'Đang mở trong ứng dụng khác' lock banner (including noisy OCR)."""
+    if not text:
+        return False
+    norm = normalize_text(text)
+    comp = compact_text(text)
+    for phrase in OPEN_IN_OTHER_APP_PHRASES:
+        if phrase in norm or phrase.replace(" ", "") in comp:
+            return True
+    return False
+
+
+@dataclass
+class CodexQuotaSnapshot:
+    source_file: str
+    event_timestamp: datetime.datetime
+    limit_id: str
+    plan_type: str
+    primary_used_percent: float
+    primary_remaining_percent: float
+    primary_window_minutes: int
+    primary_resets_at: datetime.datetime | None
+    primary_resets_epoch: int | None
+    primary_expired: bool
+    secondary_used_percent: float | None
+    secondary_remaining_percent: float | None
+    secondary_window_minutes: int | None
+    secondary_resets_at: datetime.datetime | None
+    secondary_resets_epoch: int | None
+    secondary_expired: bool
+    rate_limit_reached_type: str | None = None
+
+
+def _parse_iso_to_local_naive(ts_raw: str | None) -> datetime.datetime:
+    if ts_raw:
+        try:
+            iso = ts_raw.strip()
+            if iso.endswith("Z"):
+                iso = iso[:-1] + "+00:00"
+            dt = datetime.datetime.fromisoformat(iso)
+            if dt.tzinfo is not None:
+                return dt.astimezone().replace(tzinfo=None)
+            return dt
+        except Exception:
+            pass
+    return datetime.datetime.fromtimestamp(0)
+
+
+def _extract_latest_rate_limit_from_rollout(path: Path) -> tuple[datetime.datetime, dict[str, Any]] | None:
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return None
+    if size <= 0:
+        return None
+
+    for tail_bytes in (262144, 1048576):
+        try:
+            with path.open("rb") as f:
+                f.seek(max(0, size - tail_bytes))
+                chunk = f.read().decode("utf-8", errors="replace")
+        except OSError:
+            return None
+
+        best: tuple[datetime.datetime, dict[str, Any]] | None = None
+        for line in reversed(chunk.splitlines()):
+            if "rate_limits" not in line:
+                continue
+            try:
+                obj = json.loads(line)
+            except Exception:
+                continue
+            payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
+            rl = payload.get("rate_limits") or obj.get("rate_limits")
+            if not isinstance(rl, dict):
+                continue
+            primary = rl.get("primary")
+            if not isinstance(primary, dict) or "used_percent" not in primary:
+                continue
+            ts = _parse_iso_to_local_naive(obj.get("timestamp"))
+            if best is None or ts > best[0] or (ts == best[0] and rl.get("limit_id") == "codex"):
+                best = (ts, rl)
+                break
+        if best is not None:
+            return best
+        if size <= tail_bytes:
+            break
+    return None
+
+
+def read_codex_local_quota(
+    config: dict[str, Any],
+    now: datetime.datetime | None = None,
+) -> CodexQuotaSnapshot | None:
+    """Read live Codex 5-hour & weekly rate_limits directly from local ~/.codex state (read-only)."""
+    if not config.get("enable_local_quota_telemetry", True):
+        return None
+    if str(config.get("target_app") or "Codex").strip().lower() != "codex":
+        return None
+
+    override = str(config.get("codex_state_dir") or "").strip()
+    codex_dir = Path(override) if override else (Path.home() / ".codex")
+    if not codex_dir.exists():
+        return None
+
+    now_local = now or datetime.datetime.now()
+    candidates: list[Path] = []
+    seen_paths: set[str] = set()
+
+    def _add_candidate(raw_path: Path | str | None) -> None:
+        if not raw_path:
+            return
+        s = str(raw_path).strip()
+        if s.startswith("\\\\?\\"):
+            s = s[4:]
+        if not s:
+            return
+        key = s.lower()
+        if key in seen_paths:
+            return
+        p = Path(s)
+        try:
+            if p.exists() and p.is_file():
+                seen_paths.add(key)
+                candidates.append(p)
+        except OSError:
+            pass
+
+    # 1. Read-only query to state_5.sqlite (NTFS mtime lags behind open rollout files)
+    db_path = codex_dir / "state_5.sqlite"
+    if db_path.exists():
+        con: sqlite3.Connection | None = None
+        try:
+            uri = f"file:{db_path.as_posix()}?mode=ro"
+            con = sqlite3.connect(uri, uri=True, timeout=0.5)
+            rows = con.execute("SELECT rollout_path FROM threads ORDER BY updated_at DESC LIMIT 8").fetchall()
+            for (rpath,) in rows:
+                _add_candidate(rpath)
+        except Exception:
+            pass
+        finally:
+            if con is not None:
+                try:
+                    con.close()
+                except Exception:
+                    pass
+
+    # 2. Supplement with recent rollout-*.jsonl files from today/yesterday (or rglob fallback)
+    sess_dir = codex_dir / "sessions"
+    if sess_dir.exists():
+        recent_fs: list[Path] = []
+        for delta_days in (0, 1):
+            d = now_local.date() - datetime.timedelta(days=delta_days)
+            day_dir = sess_dir / f"{d.year:04d}" / f"{d.month:02d}" / f"{d.day:02d}"
+            if day_dir.exists():
+                try:
+                    recent_fs.extend(day_dir.glob("rollout-*.jsonl"))
+                except OSError:
+                    pass
+        if len(recent_fs) < 2:
+            try:
+                recent_fs = list(sess_dir.rglob("rollout-*.jsonl"))
+            except OSError:
+                recent_fs = []
+        recent_fs.sort(key=lambda p: p.stat().st_mtime if p.exists() else 0, reverse=True)
+        for p in recent_fs[:6]:
+            _add_candidate(p)
+
+    best_entry: tuple[datetime.datetime, int, Path, dict[str, Any]] | None = None
+    for path in candidates:
+        res = _extract_latest_rate_limit_from_rollout(path)
+        if res is None:
+            continue
+        ts, rl = res
+        pref = 1 if rl.get("limit_id") == "codex" else 0
+        if best_entry is None or (ts, pref) > (best_entry[0], best_entry[1]):
+            best_entry = (ts, pref, path, rl)
+
+    if best_entry is None:
+        return None
+
+    ev_ts, _, src_path, rl = best_entry
+    primary = rl["primary"]
+    p_used = float(primary.get("used_percent") or 0.0)
+    p_win = int(primary.get("window_minutes") or 300)
+    p_epoch_raw = primary.get("resets_at")
+    p_epoch = int(p_epoch_raw) if p_epoch_raw is not None else None
+    p_reset_dt = datetime.datetime.fromtimestamp(p_epoch) if p_epoch is not None else None
+    p_expired = bool(p_reset_dt is not None and p_reset_dt <= now_local)
+    p_rem = 100.0 if p_expired else round(max(0.0, min(100.0, 100.0 - p_used)), 1)
+
+    sec = rl.get("secondary")
+    s_used: float | None = None
+    s_rem: float | None = None
+    s_win: int | None = None
+    s_epoch: int | None = None
+    s_reset_dt: datetime.datetime | None = None
+    s_expired = False
+    if isinstance(sec, dict) and "used_percent" in sec:
+        s_used = float(sec.get("used_percent") or 0.0)
+        s_win = int(sec.get("window_minutes") or 10080)
+        s_epoch_raw = sec.get("resets_at")
+        s_epoch = int(s_epoch_raw) if s_epoch_raw is not None else None
+        s_reset_dt = datetime.datetime.fromtimestamp(s_epoch) if s_epoch is not None else None
+        s_expired = bool(s_reset_dt is not None and s_reset_dt <= now_local)
+        s_rem = 100.0 if s_expired else round(max(0.0, min(100.0, 100.0 - s_used)), 1)
+
+    reached_raw = rl.get("rate_limit_reached_type")
+    reached_str = str(reached_raw) if reached_raw else None
+
+    return CodexQuotaSnapshot(
+        source_file=src_path.name,
+        event_timestamp=ev_ts,
+        limit_id=str(rl.get("limit_id") or "codex"),
+        plan_type=str(rl.get("plan_type") or ""),
+        primary_used_percent=round(p_used, 1),
+        primary_remaining_percent=p_rem,
+        primary_window_minutes=p_win,
+        primary_resets_at=p_reset_dt,
+        primary_resets_epoch=p_epoch,
+        primary_expired=p_expired,
+        secondary_used_percent=round(s_used, 1) if s_used is not None else None,
+        secondary_remaining_percent=s_rem,
+        secondary_window_minutes=s_win,
+        secondary_resets_at=s_reset_dt,
+        secondary_resets_epoch=s_epoch,
+        secondary_expired=s_expired,
+        rate_limit_reached_type=reached_str,
+    )
+
+
+def quota_snapshot_to_dict(snap: CodexQuotaSnapshot | None, config: dict[str, Any]) -> dict[str, Any]:
+    """Serialize CodexQuotaSnapshot into a UI-ready dictionary."""
+    threshold = max(0.0, min(50.0, float(config.get("low_quota_threshold_percent", 5))))
+    if snap is None:
+        return {"available": False, "threshold": threshold}
+    return {
+        "available": True,
+        "five_hour_remaining": snap.primary_remaining_percent,
+        "five_hour_used": snap.primary_used_percent,
+        "five_hour_reset_str": snap.primary_resets_at.strftime("%H:%M:%S") if snap.primary_resets_at else "—",
+        "five_hour_expired": snap.primary_expired,
+        "weekly_remaining": snap.secondary_remaining_percent,
+        "weekly_used": snap.secondary_used_percent,
+        "weekly_reset_str": snap.secondary_resets_at.strftime("%d/%m %H:%M") if snap.secondary_resets_at else "—",
+        "weekly_expired": snap.secondary_expired,
+        "plan_type": snap.plan_type,
+        "updated_str": snap.event_timestamp.strftime("%H:%M:%S"),
+        "threshold": threshold,
+        "source_file": snap.source_file,
+    }
+
+
+def evaluate_local_quota_trigger(
+    snap: CodexQuotaSnapshot | None,
+    config: dict[str, Any],
+    now: datetime.datetime | None = None,
+    last_handled_reset_epoch: int | None = None,
+) -> tuple[bool, datetime.datetime | None, str, int | None]:
+    """Return (should_trigger, reset_dt, reason, reset_epoch) based on live local quota telemetry."""
+    if snap is None:
+        return False, None, "", None
+
+    # Weekly exhausted check
+    if (
+        snap.secondary_resets_at is not None
+        and not snap.secondary_expired
+        and snap.secondary_remaining_percent is not None
+        and snap.secondary_remaining_percent <= 0.0
+        and snap.secondary_resets_epoch != last_handled_reset_epoch
+    ):
+        return True, snap.secondary_resets_at, "Hết hạn mức hằng tuần (0%)", snap.secondary_resets_epoch
+
+    threshold = max(0.0, min(50.0, float(config.get("low_quota_threshold_percent", 5))))
+    if (
+        snap.primary_resets_at is not None
+        and not snap.primary_expired
+        and snap.primary_resets_epoch != last_handled_reset_epoch
+    ):
+        if snap.rate_limit_reached_type or snap.primary_remaining_percent <= 0.0:
+            return True, snap.primary_resets_at, "Hết hạn mức 5 giờ (0%)", snap.primary_resets_epoch
+        if threshold > 0 and snap.primary_remaining_percent <= threshold:
+            return (
+                True,
+                snap.primary_resets_at,
+                f"Hạn mức 5h còn {snap.primary_remaining_percent:.0f}% (≤ ngưỡng {threshold:.0f}%)",
+                snap.primary_resets_epoch,
+            )
+
+    return False, None, "", None
+
+
+def should_cancel_preemptive_countdown(
+    qsnap_live: CodexQuotaSnapshot | None,
+    cfg: dict[str, Any],
+) -> bool:
+    """Decide whether an active preemptive low-quota countdown should be canceled.
+
+    CRITICAL: Never cancel when primary_expired is True — that means resets_at has
+    already passed and we are inside the safety buffer waiting to resume!
+    """
+    if not cfg.get("enable_local_quota_telemetry", True):
+        return True
+    if qsnap_live is None:
+        return False
+    if qsnap_live.primary_expired:
+        return False
+    threshold = max(0.0, min(50.0, float(cfg.get("low_quota_threshold_percent", 5))))
+    if qsnap_live.rate_limit_reached_type or qsnap_live.primary_remaining_percent <= 0.0:
+        return False
+    if threshold <= 0.0 or qsnap_live.primary_remaining_percent > threshold:
+        return True
+    return False
 
 
 def compute_wake_time(
@@ -412,6 +866,24 @@ def compute_wake_time(
         reset_dt += datetime.timedelta(days=1)
     wake_dt = reset_dt + datetime.timedelta(seconds=buffer_seconds)
     return reset_dt, wake_dt
+
+
+class LASTINPUTINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
+
+
+def get_user_idle_seconds() -> float:
+    """Return seconds elapsed since the last keyboard/mouse input on Windows."""
+    try:
+        lii = LASTINPUTINFO()
+        lii.cbSize = ctypes.sizeof(LASTINPUTINFO)
+        if not user32.GetLastInputInfo(ctypes.byref(lii)):
+            return 9999.0
+        now_tick = int(kernel32.GetTickCount64() & 0xFFFFFFFF) if hasattr(kernel32, "GetTickCount64") else int(kernel32.GetTickCount() & 0xFFFFFFFF)
+        elapsed_ms = (now_tick - int(lii.dwTime)) & 0xFFFFFFFF
+        return elapsed_ms / 1000.0
+    except Exception:
+        return 9999.0
 
 
 class KeepAwake:
@@ -637,6 +1109,8 @@ def find_codex_window(config: dict[str, Any]) -> WindowInfo | None:
         score = 0
         exe_lower = exe_path.lower()
         title_lower = title.lower()
+        if title_lower == "skydive":
+            return True
         if target_app in ("tùy chỉnh", "tuy chinh", "custom"):
             if not custom_filter:
                 return True
@@ -663,6 +1137,8 @@ def find_codex_window(config: dict[str, Any]) -> WindowInfo | None:
             score += 20
         if not is_min:
             score += 5
+        if width > 0 and height > 0:
+            score += min(30, (width * height) // 50000)
 
         candidates.append(
             (
@@ -723,9 +1199,9 @@ def paste_and_submit(prompt: str) -> None:
         pyautogui.hotkey("ctrl", "a")
         time.sleep(0.08)
         pyautogui.hotkey("ctrl", "v")
-        time.sleep(0.25)
+        time.sleep(0.65 if len(prompt) > 400 else 0.30)
         pyautogui.press("enter")
-        time.sleep(0.35)
+        time.sleep(0.45)
     finally:
         if prev_clip is not None:
             try:
@@ -791,12 +1267,15 @@ def is_quota_locked(banner_text: str, config: dict[str, Any]) -> tuple[bool, str
     """Check if the lower floating-banner zone currently shows an active quota lock or reset card."""
     if not banner_text:
         return False, ""
-    notice = parse_quota_notice(banner_text, config, resume_prompt=None)
+    filtered = _filter_reset_completed_lines(banner_text)
+    if not filtered.strip():
+        return False, ""
+    notice = parse_quota_notice(filtered, config, resume_prompt=None)
     if notice:
         return True, f"{notice.matched_keyword} ({notice.raw_time_str or 'chưa rõ giờ'})"
 
-    norm = normalize_text(banner_text)
-    comp = compact_text(banner_text)
+    norm = normalize_text(filtered)
+    comp = compact_text(filtered)
     lock_kws = config.get("lock_indicator_keywords") or DEFAULT_CONFIG["lock_indicator_keywords"]
     for kw in lock_kws:
         nk = normalize_text(kw)
@@ -808,8 +1287,19 @@ def is_quota_locked(banner_text: str, config: dict[str, Any]) -> tuple[bool, str
     return False, ""
 
 
+def _unique_significant_words(words: list[str], min_len: int = 4) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for w in words:
+        clean = re.sub(r"[^a-z0-9]", "", w)
+        if len(clean) >= min_len and clean not in seen:
+            seen.add(clean)
+            out.append(clean)
+    return out
+
+
 def is_prompt_still_in_input(input_text: str, prompt: str, placeholders: list[str]) -> bool:
-    """Return True if the input box still contains the pasted prompt rather than placeholder/empty."""
+    """Return True if the input box still contains the pasted prompt (supports long scrolled prompts)."""
     if not input_text or not input_text.strip():
         return False
     norm_in = normalize_text(input_text)
@@ -817,13 +1307,20 @@ def is_prompt_still_in_input(input_text: str, prompt: str, placeholders: list[st
     norm_prompt = normalize_text(prompt)
     comp_prompt = compact_text(prompt)
 
-    tokens = [t for t in norm_prompt.split() if len(t) >= 2]
-    matched_tokens = sum(1 for t in tokens if t in norm_in)
-    has_prompt_words = (len(tokens) >= 3 and matched_tokens >= max(3, int(len(tokens) * 0.4))) or (
-        len(comp_prompt) >= 10 and comp_prompt[:12] in comp_in
-    )
-    if has_prompt_words:
+    if len(comp_prompt) >= 12 and (comp_prompt[:14] in comp_in or comp_prompt[-16:] in comp_in):
         return True
+
+    raw_words = norm_prompt.split()
+    tokens_2 = [t for t in raw_words if len(t) >= 2]
+    if len(raw_words) <= 60:
+        matched_tokens = sum(1 for t in tokens_2 if t in norm_in)
+        if len(tokens_2) >= 3 and matched_tokens >= max(3, int(len(tokens_2) * 0.4)):
+            return True
+    else:
+        edge_words = _unique_significant_words(raw_words[:30] + raw_words[-30:], min_len=4)
+        matched_edge = sum(1 for w in edge_words if w in norm_in)
+        if len(edge_words) >= 4 and matched_edge >= 3:
+            return True
 
     for ph in placeholders:
         nph = normalize_text(ph)
@@ -849,11 +1346,26 @@ def evaluate_send_verification(
 
     pre_chat_n = normalize_text(pre.chat_text)
     post_chat_n = normalize_text(post.chat_text)
-    prompt_tokens = [t for t in normalize_text(prompt).split() if len(t) >= 3]
-    prompt_in_chat = len(prompt_tokens) >= 3 and sum(1 for t in prompt_tokens if t in post_chat_n) >= max(
-        3, int(len(prompt_tokens) * 0.45)
+    norm_prompt_words = normalize_text(prompt).split()
+    if len(norm_prompt_words) <= 60:
+        prompt_tokens = [t for t in norm_prompt_words if len(t) >= 3]
+        prompt_in_chat = len(prompt_tokens) >= 3 and sum(1 for t in prompt_tokens if t in post_chat_n) >= max(
+            3, int(len(prompt_tokens) * 0.45)
+        )
+    else:
+        edge_sig = _unique_significant_words(norm_prompt_words[:35] + norm_prompt_words[-35:], min_len=4)
+        prompt_in_chat = len(edge_sig) >= 4 and sum(1 for w in edge_sig if w in post_chat_n) >= 4
+
+    processing_markers = (
+        "dang suy nghi",
+        "thinking",
+        "generating",
+        "dung lai",
+        "stop",
+        "dang xu ly",
+        "tam dung",
+        "working",
     )
-    processing_markers = ("dang suy nghi", "thinking", "generating", "dung lai", "stop", "dang xu ly")
     processing_started = any(m in post_chat_n and m not in pre_chat_n for m in processing_markers)
     text_diff = (
         bool(post_chat_n)
@@ -1516,8 +2028,8 @@ class OCRBackend(BaseBackend):
         window_rect: tuple[int, int, int, int] = (0, 0, 0, 0),
     ) -> ZoneSnapshot:
         """Extract banner, input, and chat zones from a full window BGR image."""
-        h = full_bgr.shape[0]
-        banner_ratio = min(0.8, max(0.25, float(self.config.get("ocr_banner_zone_ratio", 0.48))))
+        h, w = full_bgr.shape[:2]
+        banner_ratio = min(0.8, max(0.25, float(self.config.get("ocr_banner_zone_ratio", 0.52))))
         input_ratio = min(0.45, max(0.12, float(self.config.get("ocr_input_zone_ratio", 0.22))))
         chat_top_ratio = min(0.6, max(0.05, float(self.config.get("ocr_chat_zone_top_ratio", 0.25))))
 
@@ -1528,6 +2040,21 @@ class OCRBackend(BaseBackend):
         banner_text, banner_boxes = self.extract_text_from_image(
             full_bgr[banner_split_y:, :, :], origin_x=origin_x, origin_y=origin_y + banner_split_y
         )
+
+        # Codex 26.1215+ may render a centered reset modal above the bottom banner zone
+        if self.config.get("ocr_check_center_modal", True) and not is_quota_locked(banner_text, self.config)[0]:
+            my0, my1 = int(h * 0.20), int(h * 0.62)
+            mx0, mx1 = int(w * 0.20), int(w * 0.86)
+            if (my1 - my0) >= 60 and (mx1 - mx0) >= 120:
+                modal_text, modal_boxes = self.extract_text_from_image(
+                    full_bgr[my0:my1, mx0:mx1, :], origin_x=origin_x + mx0, origin_y=origin_y + my0
+                )
+                modal_filtered = _filter_reset_completed_lines(modal_text)
+                m_norm = normalize_text(modal_filtered)
+                m_comp = compact_text(modal_filtered)
+                if any(p in m_norm or p.replace(" ", "") in m_comp for p in MODAL_LOCK_PHRASES):
+                    banner_boxes = sorted(modal_boxes + banner_boxes, key=lambda b: (b.top_screen, b.cx_screen))
+                    banner_text = "\n".join(b.text for b in banner_boxes)
         input_screen_y = origin_y + input_split_y
         input_boxes = [b for b in banner_boxes if b.top_screen >= input_screen_y]
         if not input_boxes:
@@ -2011,6 +2538,8 @@ class WatcherEngine:
         on_log: Callable[[str, str], None] | None = None,
         on_notify: Callable[[str, str, str], None] | None = None,
         on_history_update: Callable[[], None] | None = None,
+        on_scan_result: Callable[[dict[str, Any]], None] | None = None,
+        on_quota_update: Callable[[dict[str, Any]], None] | None = None,
         before_ocr_capture: Callable[[], None] | None = None,
         after_ocr_capture: Callable[[], None] | None = None,
         dry_run: bool = False,
@@ -2023,6 +2552,8 @@ class WatcherEngine:
         self.on_log = on_log
         self.on_notify = on_notify
         self.on_history_update = on_history_update
+        self.on_scan_result = on_scan_result
+        self.on_quota_update = on_quota_update
         self.before_ocr_capture = before_ocr_capture
         self.after_ocr_capture = after_ocr_capture
         self.dry_run = dry_run
@@ -2043,6 +2574,88 @@ class WatcherEngine:
         self.success_count = 0
         self.is_paused = False
         self.is_running = False
+        self.last_diagnostic: dict[str, Any] = {}
+        self.last_quota_info: dict[str, Any] = {}
+
+    def get_last_diagnostic(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self.last_diagnostic)
+
+    def get_last_quota_info(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self.last_quota_info)
+
+    def _refresh_local_quota(self, cfg: dict[str, Any]) -> CodexQuotaSnapshot | None:
+        qsnap = read_codex_local_quota(cfg)
+        info = quota_snapshot_to_dict(qsnap, cfg)
+        with self._lock:
+            self.last_quota_info = info
+        if self.on_quota_update:
+            try:
+                self.on_quota_update(dict(info))
+            except Exception:
+                pass
+        return qsnap
+
+    def _record_diagnostic(
+        self,
+        snap: ZoneSnapshot | None,
+        win: WindowInfo | None,
+        notice: QuotaNotice | None,
+        locked: bool,
+        lock_reason: str,
+    ) -> None:
+        if notice is not None:
+            if notice.hour is not None and notice.minute is not None:
+                nsum = f"Phát hiện ({notice.matched_keyword}) -> {notice.hour:02d}:{notice.minute:02d}"
+            elif notice.relative_seconds:
+                nsum = f"Phát hiện ({notice.matched_keyword}) -> +{notice.relative_seconds // 60} phút"
+            else:
+                nsum = f"Phát hiện ({notice.matched_keyword}) -> chưa rõ giờ"
+        else:
+            nsum = "Không thấy thông báo hết quota"
+
+        banner_str = (snap.banner_text if snap else "").strip()
+        other_app = is_open_in_another_app(banner_str) if banner_str else False
+        if locked:
+            lock_status = f"ĐANG KHÓA ({lock_reason})"
+        elif other_app:
+            lock_status = "Đang mở trong ứng dụng khác"
+        else:
+            lock_status = "Sẵn sàng / Không khóa"
+
+        qi = self.get_last_quota_info()
+        if qi.get("available"):
+            q_sum = (
+                f"5h còn {qi['five_hour_remaining']:.0f}% (hồi {qi['five_hour_reset_str']})"
+                + (
+                    f" • Tuần còn {qi['weekly_remaining']:.0f}%"
+                    if qi.get("weekly_remaining") is not None
+                    else ""
+                )
+            )
+        else:
+            q_sum = "Chưa có dữ liệu % nội bộ"
+
+        diag = {
+            "timestamp": datetime.datetime.now().strftime("%H:%M:%S"),
+            "capture_source": snap.capture_source if snap else "—",
+            "window_title": win.title if win else "—",
+            "window_rect": str(snap.window_rect if snap else (win.rect if win else "—")),
+            "banner_text": banner_str,
+            "input_text": (snap.input_text if snap else "").strip(),
+            "lock_status": lock_status,
+            "open_in_other_app": other_app,
+            "notice_summary": nsum,
+            "quota_summary": q_sum,
+        }
+        with self._lock:
+            self.last_diagnostic = diag
+        if self.on_scan_result:
+            try:
+                self.on_scan_result(dict(diag))
+            except Exception:
+                pass
 
     def _log(self, level: str, msg: str) -> None:
         if level == "WARNING":
@@ -2093,10 +2706,13 @@ class WatcherEngine:
         else:
             self.keep_awake.disable()
 
-    def _wake_display_if_needed(self, cfg: dict[str, Any], reason: str) -> None:
+    def _wake_display_if_needed(self, cfg: dict[str, Any], reason: str, force: bool = False) -> None:
         if not cfg.get("allow_display_off_while_waiting", True):
             return
         if self.keep_awake.display_held:
+            return
+        # Avoid nudging mouse or logging spam while user is actively using the PC
+        if not force and get_user_idle_seconds() < 45.0:
             return
         keep_sys = bool(cfg.get("prevent_sleep", True))
         self.keep_awake.pulse_display_on(keep_system=keep_sys)
@@ -2219,14 +2835,26 @@ class WatcherEngine:
         minimized = False
         try:
             self._wake_display_if_needed(cfg, "trước khi quét OCR")
-            if cfg.get("auto_minimize_before_ocr", True) and self.before_ocr_capture:
-                self.before_ocr_capture()
-                minimized = True
-                time.sleep(0.18)
             win = find_codex_window(cfg)
             if not win:
                 return None
-            return ocr_backend.capture_zones(win, prefer_mss=prefer_mss)
+
+            # Only hide GUI when actually capturing via mss (PrintWindow works offscreen with zero flicker)
+            if not prefer_mss and cfg.get("ocr_use_printwindow", True) and not win.is_minimized:
+                pw_res = ocr_backend._capture_window_printwindow(win)
+                if pw_res is not None and pw_res[0].size > 0:
+                    snap = ocr_backend.analyze_zones_from_image(
+                        pw_res[0], origin_x=pw_res[1], origin_y=pw_res[2], capture_source="PrintWindow", window_rect=win.rect
+                    )
+                    if len(snap.banner_boxes) >= 2:
+                        return snap
+
+            if cfg.get("auto_minimize_before_ocr", True) and self.before_ocr_capture:
+                self.before_ocr_capture()
+                minimized = True
+                time.sleep(0.16)
+            win = find_codex_window(cfg) or win
+            return ocr_backend.capture_zones(win, prefer_mss=True)
         finally:
             if minimized and self.after_ocr_capture:
                 self.after_ocr_capture()
@@ -2282,8 +2910,20 @@ class WatcherEngine:
 
                 self._wake_display_if_needed(cfg, f"kiểm tra mở khóa #{attempt}")
 
-                # Bước A: Focus cửa sổ và chụp OCR kiểm tra thẻ nổi vùng dưới
+                # Bước A: Focus cửa sổ (hoặc tự mở lại nếu đã tắt) và chụp OCR kiểm tra thẻ nổi vùng dưới
                 win = find_codex_window(cfg)
+                if not win and cfg.get("auto_open_codex_on_startup", True):
+                    self._log(
+                        "INFO",
+                        f"[Bước A - Lần #{attempt}] Cửa sổ {target_app} đang đóng -> tự động mở lại...",
+                    )
+                    ok_open, msg_open = self.ensure_target_ready(launch_if_missing=True)
+                    self._log("INFO" if ok_open else "WARNING", msg_open)
+                    if ok_open:
+                        sig_open = self._sleep_interruptible(3.0, break_on_pause=False)
+                        if sig_open == "stop":
+                            return False
+                        win = find_codex_window(cfg)
                 if not win:
                     self._log("WARNING", f"Không tìm thấy cửa sổ {target_app}. Thử lại sau {retry_interval}s...")
                     self._release_display_if_allowed(cfg)
@@ -2306,6 +2946,31 @@ class WatcherEngine:
                     self._release_display_if_allowed(cfg)
                     self._sleep_interruptible(retry_interval, break_on_pause=not manual_trigger)
                     continue
+
+                if is_open_in_another_app(pre.banner_text):
+                    if cfg.get("auto_click_retry_on_app_lock", True):
+                        retry_boxes = ocr_backend.find_matching_boxes(
+                            pre.banner_boxes, ["Thử lại", "Thir lai", "Retry"], exact_short=True
+                        )
+                        if retry_boxes:
+                            rb = max(retry_boxes, key=lambda b: b.top_screen)
+                            self._log(
+                                "INFO",
+                                f"[Bước A - Lần #{attempt}] Đoạn chat đang mở ở app khác -> tự bấm '{rb.text}' để chiếm lại...",
+                            )
+                            pyautogui.click(rb.cx_screen, rb.cy_screen)
+                            time.sleep(2.0)
+                            recap = self._capture_zones_safe(ocr_backend, cfg, prefer_mss=True, keep_display_held=True)
+                            if recap:
+                                pre = recap
+                    if is_open_in_another_app(pre.banner_text):
+                        self._log(
+                            "WARNING",
+                            f"[Bước A - Lần #{attempt}] Đoạn chat đang mở trong ứng dụng khác -> chờ chu kỳ tiếp theo ({retry_interval}s)...",
+                        )
+                        self._release_display_if_allowed(cfg)
+                        self._sleep_interruptible(retry_interval, break_on_pause=not manual_trigger)
+                        continue
 
                 locked, lock_reason = is_quota_locked(pre.banner_text, cfg)
                 if locked:
@@ -2383,8 +3048,22 @@ class WatcherEngine:
     def _run_immediate_scan(self, ocr_backend: OCRBackend) -> None:
         cfg = self._get_cfg()
         self._log("INFO", "Đang quét OCR tức thì trên cửa sổ mục tiêu...")
+        qsnap = self._refresh_local_quota(cfg)
+        if qsnap is not None:
+            w_part = (
+                f" | Tuần còn {qsnap.secondary_remaining_percent:.0f}%"
+                if qsnap.secondary_remaining_percent is not None
+                else ""
+            )
+            r_part = qsnap.primary_resets_at.strftime("%H:%M:%S") if qsnap.primary_resets_at else "—"
+            self._log(
+                "INFO",
+                f"Telemetry nội bộ: 5h còn {qsnap.primary_remaining_percent:.0f}% (hồi {r_part}){w_part}.",
+            )
+        win = find_codex_window(cfg)
         snap = self._capture_zones_safe(ocr_backend, cfg, prefer_mss=False)
         if not snap:
+            self._record_diagnostic(None, win, None, False, "")
             self._log("WARNING", "Không tìm thấy hoặc không chụp được cửa sổ mục tiêu.")
             return
         lines = [ln for ln in snap.banner_text.splitlines() if ln.strip()]
@@ -2395,6 +3074,8 @@ class WatcherEngine:
         for ln in lines[:12]:
             self._log("INFO", f"  OCR> {ln}")
         notice = parse_quota_notice(snap.banner_text, cfg, resume_prompt=None)
+        locked, reason = is_quota_locked(snap.banner_text, cfg)
+        self._record_diagnostic(snap, win, notice, locked, reason)
         if notice and notice.hour is not None and notice.minute is not None:
             buf_s = int(cfg.get("buffer_seconds", 90))
             reset_dt, wake_dt = compute_wake_time(notice.hour, notice.minute, datetime.datetime.now(), buf_s)
@@ -2402,8 +3083,14 @@ class WatcherEngine:
                 "INFO",
                 f"Phát hiện quota ({notice.matched_keyword}): hồi {reset_dt.strftime('%H:%M')} -> dự kiến chạy {wake_dt.strftime('%H:%M:%S')}.",
             )
+        elif notice and notice.relative_seconds:
+            buf_s = int(cfg.get("buffer_seconds", 90))
+            wake_dt = datetime.datetime.now() + datetime.timedelta(seconds=notice.relative_seconds + buf_s)
+            self._log(
+                "INFO",
+                f"Phát hiện quota ({notice.matched_keyword}): hồi sau {notice.relative_seconds // 60} phút -> dự kiến chạy {wake_dt.strftime('%H:%M:%S')}.",
+            )
         else:
-            locked, reason = is_quota_locked(snap.banner_text, cfg)
             if locked:
                 self._log("INFO", f"Phát hiện trạng thái khóa quota: {reason}")
             else:
@@ -2426,10 +3113,12 @@ class WatcherEngine:
                     ok_chat, chat_msg = ocr_backend.ensure_target_chat_selected(win, target_chat)
                     self._log("INFO" if ok_chat else "WARNING", chat_msg)
 
-        self._status("WATCHING", "Đang canh quota", "Khởi động bộ quét OCR...", None)
+        self._status("WATCHING", "Đang canh quota", "Khởi động bộ quét kép (Telemetry + OCR)...", None)
+        self._refresh_local_quota(init_cfg)
 
         last_handled_hm: tuple[int, int] | None = None
         last_handled_at: datetime.datetime | None = None
+        last_handled_reset_epoch: int | None = None
         banner_cleared_since_action = True
 
         try:
@@ -2470,57 +3159,105 @@ class WatcherEngine:
                 fallback_wait_min = max(1, int(cfg.get("fallback_wait_minutes", 5)))
                 cooldown = max(3, int(cfg.get("post_action_cooldown_seconds", 15)))
 
+                qsnap = self._refresh_local_quota(cfg)
+                now = datetime.datetime.now()
+                local_trig, local_reset_dt, local_reason, local_epoch = evaluate_local_quota_trigger(
+                    qsnap, cfg, now, last_handled_reset_epoch
+                )
+
+                win_now = find_codex_window(cfg)
                 snap = self._capture_zones_safe(ocr_backend, cfg, prefer_mss=False)
-                if not snap:
+                if not snap and not local_trig:
                     app_name = str(cfg.get("target_app") or "Codex")
+                    self._record_diagnostic(None, win_now, None, False, "")
                     self._status("WAITING_WINDOW", f"Chưa thấy {app_name}", "Đang chờ cửa sổ mở...", None)
                     self._sleep_interruptible(poll_interval, break_on_pause=True)
                     continue
 
-                # Chỉ phát hiện quota trên vùng thẻ nổi nửa dưới để tránh đọc nhầm lịch sử phía trên
-                notice = parse_quota_notice(snap.banner_text, cfg, resume_prompt=None)
-                if not notice:
-                    banner_cleared_since_action = True
-                    self._status(
-                        "WATCHING",
-                        "Đang canh quota",
-                        f"Quét {snap.capture_source} • Chưa thấy hết quota",
-                        None,
+                notice = parse_quota_notice(snap.banner_text, cfg, resume_prompt=None) if snap else None
+                locked_now, lock_reason_now = is_quota_locked(snap.banner_text, cfg) if snap else (False, "")
+                self._record_diagnostic(snap, win_now, notice, locked_now, lock_reason_now)
+
+                active_reset_epoch: int | None = None
+                is_preemptive_threshold = False
+
+                if notice:
+                    if (
+                        not banner_cleared_since_action
+                        and notice.hour is not None
+                        and notice.minute is not None
+                        and last_handled_hm == (notice.hour, notice.minute)
+                        and last_handled_at is not None
+                        and (now - last_handled_at).total_seconds() < stale_ignore_min * 60
+                    ):
+                        self._sleep_interruptible(poll_interval, break_on_pause=True)
+                        continue
+
+                    if notice.hour is not None and notice.minute is not None:
+                        reset_dt, wake_dt = compute_wake_time(notice.hour, notice.minute, now, buffer_seconds=buffer_seconds)
+                        # Upgrade to exact second-level reset timestamp from local telemetry if close (<= 180s)
+                        if (
+                            qsnap is not None
+                            and qsnap.primary_resets_at is not None
+                            and not qsnap.primary_expired
+                            and abs((qsnap.primary_resets_at - reset_dt).total_seconds()) <= 180
+                        ):
+                            reset_dt = qsnap.primary_resets_at
+                            wake_dt = reset_dt + datetime.timedelta(seconds=buffer_seconds)
+                            active_reset_epoch = qsnap.primary_resets_epoch
+                        reset_str = reset_dt.strftime("%H:%M:%S")
+                        wake_str = wake_dt.strftime("%H:%M:%S")
+                        self._log(
+                            "INFO",
+                            f"PHÁT HIỆN HẾT QUOTA ({notice.matched_keyword}) -> Giờ hồi: {reset_str} | Hẹn chạy (+{buffer_seconds}s): {wake_str}",
+                        )
+                    elif notice.relative_seconds and notice.relative_seconds > 0:
+                        reset_dt = now + datetime.timedelta(seconds=notice.relative_seconds)
+                        wake_dt = reset_dt + datetime.timedelta(seconds=buffer_seconds)
+                        reset_str = reset_dt.strftime("%H:%M:%S")
+                        wake_str = wake_dt.strftime("%H:%M:%S")
+                        self._log(
+                            "INFO",
+                            f"PHÁT HIỆN HẾT QUOTA ({notice.matched_keyword}) -> Hồi sau {notice.relative_seconds // 60}p ({reset_str}) | Hẹn chạy (+{buffer_seconds}s): {wake_str}",
+                        )
+                    else:
+                        wake_dt = now + datetime.timedelta(minutes=fallback_wait_min) + datetime.timedelta(seconds=buffer_seconds)
+                        reset_str = f"+{fallback_wait_min}p"
+                        wake_str = wake_dt.strftime("%H:%M:%S")
+                        self._log(
+                            "INFO",
+                            f"PHÁT HIỆN HẾT QUOTA ({notice.matched_keyword}) không rõ HH:MM -> Chờ đến {wake_str}.",
+                        )
+                elif local_trig and local_reset_dt is not None:
+                    reset_dt = local_reset_dt
+                    wake_dt = reset_dt + datetime.timedelta(seconds=buffer_seconds)
+                    active_reset_epoch = local_epoch
+                    is_preemptive_threshold = bool(
+                        qsnap is not None
+                        and qsnap.primary_remaining_percent > 0.0
+                        and not qsnap.rate_limit_reached_type
                     )
-                    self._sleep_interruptible(poll_interval, break_on_pause=True)
-                    continue
-
-                now = datetime.datetime.now()
-                if (
-                    not banner_cleared_since_action
-                    and notice.hour is not None
-                    and notice.minute is not None
-                    and last_handled_hm == (notice.hour, notice.minute)
-                    and last_handled_at is not None
-                    and (now - last_handled_at).total_seconds() < stale_ignore_min * 60
-                ):
-                    self._sleep_interruptible(poll_interval, break_on_pause=True)
-                    continue
-
-                if notice.hour is not None and notice.minute is not None:
-                    reset_dt, wake_dt = compute_wake_time(notice.hour, notice.minute, now, buffer_seconds=buffer_seconds)
-                    reset_str = reset_dt.strftime("%H:%M")
+                    reset_str = reset_dt.strftime("%H:%M:%S")
                     wake_str = wake_dt.strftime("%H:%M:%S")
                     self._log(
                         "INFO",
-                        f"PHÁT HIỆN HẾT QUOTA ({notice.matched_keyword}) -> Giờ hồi: {reset_str} | Hẹn chạy (+{buffer_seconds}s): {wake_str}",
+                        f"PHÁT HIỆN NGƯỠNG HẠN MỨC ({local_reason}) -> Giờ hồi chính xác: {reset_str} | Hẹn chạy (+{buffer_seconds}s): {wake_str}",
                     )
                 else:
-                    wake_dt = now + datetime.timedelta(minutes=fallback_wait_min) + datetime.timedelta(seconds=buffer_seconds)
-                    reset_str = f"+{fallback_wait_min}p"
-                    wake_str = wake_dt.strftime("%H:%M:%S")
-                    self._log(
-                        "INFO",
-                        f"PHÁT HIỆN HẾT QUOTA ({notice.matched_keyword}) không rõ HH:MM -> Chờ đến {wake_str}.",
-                    )
+                    banner_cleared_since_action = True
+                    if snap and is_open_in_another_app(snap.banner_text):
+                        sub_txt = "Lưu ý: đoạn chat đang mở ở ứng dụng khác"
+                    elif qsnap is not None:
+                        src_label = snap.capture_source if snap else "Telemetry"
+                        sub_txt = f"{src_label} • 5h còn {qsnap.primary_remaining_percent:.0f}% • Chưa chạm ngưỡng"
+                    else:
+                        sub_txt = f"Quét {snap.capture_source if snap else 'OCR'} • Chưa thấy hết quota"
+                    self._status("WATCHING", "Đang canh quota", sub_txt, None)
+                    self._sleep_interruptible(poll_interval, break_on_pause=True)
+                    continue
 
                 self._notify(
-                    "Phát hiện hết quota!",
+                    "Đã hẹn giờ hồi quota!",
                     f"Giờ hồi: {reset_str} • Tự gửi tiếp lúc {wake_str}",
                     "quota",
                 )
@@ -2529,12 +3266,26 @@ class WatcherEngine:
                 self._release_display_if_allowed(cfg)
                 wake_before_s = max(5.0, float(cfg.get("wake_display_before_reset_seconds", 30)))
                 woke_before_reset = False
+                canceled_by_telemetry = False
+                last_live_refresh = time.monotonic()
                 while not self._stop_event.is_set():
                     if self._pause_event.is_set() or self._send_now_event.is_set():
                         break
                     if self._scan_now_event.is_set():
                         self._scan_now_event.clear()
                         self._run_immediate_scan(ocr_backend)
+                    if time.monotonic() - last_live_refresh >= 15.0:
+                        last_live_refresh = time.monotonic()
+                        cur_cfg = self._get_cfg()
+                        qsnap_live = self._refresh_local_quota(cur_cfg)
+                        if is_preemptive_threshold:
+                            if should_cancel_preemptive_countdown(qsnap_live, cur_cfg):
+                                self._log(
+                                    "INFO",
+                                    "Hủy đếm ngược chủ động do ngưỡng % thay đổi hoặc hạn mức đã được đặt lại.",
+                                )
+                                canceled_by_telemetry = True
+                                break
                     rem = (wake_dt - datetime.datetime.now()).total_seconds()
                     if rem <= 0:
                         break
@@ -2544,7 +3295,7 @@ class WatcherEngine:
                         and rem <= wake_before_s
                     ):
                         woke_before_reset = True
-                        self._wake_display_if_needed(cfg, f"trước giờ hồi quota {int(wake_before_s)}s")
+                        self._wake_display_if_needed(cfg, f"trước giờ hồi quota {int(wake_before_s)}s", force=True)
                     self._apply_keep_awake(force_display_on=woke_before_reset)
                     self._status(
                         "COUNTDOWN",
@@ -2556,15 +3307,16 @@ class WatcherEngine:
 
                 if self._stop_event.is_set():
                     break
-                if self._pause_event.is_set():
-                    continue
-                if self._send_now_event.is_set():
+                if self._pause_event.is_set() or self._send_now_event.is_set() or canceled_by_telemetry:
                     continue
 
                 # Đếm ngược về 0 -> Vào chu kỳ Verify-until-Success
                 ok = self._run_verify_until_success(ocr_backend, reset_str, wake_str, manual_trigger=False)
                 if ok:
-                    last_handled_hm = (notice.hour, notice.minute) if notice.hour is not None and notice.minute is not None else None
+                    if notice is not None and notice.hour is not None and notice.minute is not None:
+                        last_handled_hm = (notice.hour, notice.minute)
+                    if active_reset_epoch is not None:
+                        last_handled_reset_epoch = active_reset_epoch
                     last_handled_at = datetime.datetime.now()
                     banner_cleared_since_action = False
                     if max_retries > 0 and self.success_count >= max_retries:

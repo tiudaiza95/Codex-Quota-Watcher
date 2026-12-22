@@ -1,10 +1,12 @@
 *.log
 __pycache__/
 *.pyc
+.pytest_cache/
 .env*
 *.session
 *.session-journal
+*.lnk
+*.tmp
 logs/
 config.json
 history.json
-

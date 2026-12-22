@@ -563,6 +563,368 @@ class RapidOCREndToEndTests(unittest.TestCase):
         self.assertFalse(active_c)
         self.assertIsNone(box_c)
 
+    def test_codex_26_1215_new_quota_strings_and_false_lock_guard(self) -> None:
+        cfg = dict(cw.DEFAULT_CONFIG)
+        cases = [
+            ("Bạn đã dùng hết mức sử dụng cho đến 19:19", 19, 19),
+            ("Bạn đã hết hạn mức sử dụng. Chờ đến 03:53", 3, 53),
+            ("Đặt lại vào 23 thg 12 lúc 03:53", 3, 53),
+            ("Bạn đã đạt giới hạn sử dụng. Hãy thêm credit hoặc nâng cấp gói, thử lại vào 21:40.", 21, 40),
+        ]
+        for text, exp_h, exp_m in cases:
+            with self.subTest(text=text):
+                notice = cw.parse_quota_notice(text, cfg)
+                self.assertIsNotNone(notice, f"Failed on: {text!r}")
+                self.assertEqual((notice.hour, notice.minute), (exp_h, exp_m))
+                locked, _ = cw.is_quota_locked(text, cfg)
+                self.assertTrue(locked)
+
+        rel_notice = cw.parse_quota_notice("Đặt lại sau 2 giờ 15 phút", cfg)
+        self.assertIsNotNone(rel_notice)
+        self.assertEqual(rel_notice.relative_seconds, 8100)
+
+        # False-lock guard: reset-completed phrases must NOT trigger quota lock
+        for ok_text in (
+            "Giới hạn sử dụng đã được đặt lại",
+            "Bây giờ bạn có thể tiếp tục tác vụ",
+            "Usage limits reset",
+        ):
+            with self.subTest(ok_text=ok_text):
+                self.assertIsNone(cw.parse_quota_notice(ok_text, cfg))
+                locked, _ = cw.is_quota_locked(ok_text, cfg)
+                self.assertFalse(locked)
+
+    def test_long_prompt_4000_chars_input_and_verify(self) -> None:
+        cfg = dict(cw.DEFAULT_CONFIG)
+        _, _, placeholders, _ = cw.resolve_target_config(cfg)
+        header = "Hãy thực hiện tái kiểm toán hồi quy đầy đủ trên bundle nguồn v1.8.5. "
+        body = "Kiểm tra tỉnh thành và đặc khu Việt Nam sau sáp nhập theo chế độ 2cap và 3cap. " * 45
+        tail = "Kết luận thẳng GO hoặc NO-GO cho việc bật tạo đơn thật tại cuối báo cáo."
+        long_prompt = header + body + tail
+        self.assertGreater(len(long_prompt), 3500)
+
+        # Scrolled input box showing only the tail must be detected as still stuck in input
+        self.assertTrue(cw.is_prompt_still_in_input(tail, long_prompt, placeholders))
+        # New Codex 26.1215 placeholders must mean cleared
+        self.assertFalse(cw.is_prompt_still_in_input("Yêu cầu thay đổi tiếp theo", long_prompt, placeholders))
+        self.assertFalse(cw.is_prompt_still_in_input("Làm việc với ChatGPT", long_prompt, placeholders))
+
+        pre_snap = cw.ZoneSnapshot(
+            banner_text="Yêu cầu thay đổi tiếp theo",
+            banner_boxes=[],
+            input_text="Yêu cầu thay đổi tiếp theo",
+            input_boxes=[],
+            chat_text="Đã xong bước trước.",
+            chat_boxes=[],
+            chat_thumb=np.zeros((96, 160), dtype=np.uint8),
+        )
+        post_working = cw.ZoneSnapshot(
+            banner_text="Yêu cầu thay đổi tiếp theo",
+            banner_boxes=[],
+            input_text="Yêu cầu thay đổi tiếp theo",
+            input_boxes=[],
+            chat_text="Đã xong bước trước.\n" + tail + "\nĐang xử lý…",
+            chat_boxes=[],
+            chat_thumb=np.zeros((96, 160), dtype=np.uint8),
+        )
+        vr = cw.evaluate_send_verification(pre_snap, post_working, long_prompt, cfg)
+        self.assertTrue(vr.verified, f"Expected verified=True, got: {vr}")
+
+    def test_center_modal_rapidocr_codex_26_1215(self) -> None:
+        logger = logging.getLogger("test_modal_261215")
+        cfg = dict(cw.DEFAULT_CONFIG)
+        backend = cw.OCRBackend(cfg, logger)
+        font_path = Path(r"C:\Windows\Fonts\segoeui.ttf")
+        font_lg = ImageFont.truetype(str(font_path), 18) if font_path.exists() else ImageFont.load_default()
+        font_md = ImageFont.truetype(str(font_path), 15) if font_path.exists() else ImageFont.load_default()
+
+        img = Image.new("RGB", (1920, 1040), color=(24, 24, 27))
+        draw = ImageDraw.Draw(img)
+        # Centered modal in y: 20%..62% (208..644)
+        draw.rounded_rectangle([620, 300, 1300, 480], radius=20, fill=(39, 39, 42))
+        draw.text((665, 340), "Bạn đã hết hạn mức sử dụng", fill=(244, 244, 245), font=font_lg)
+        draw.text((665, 390), "Chờ đến 19:19 để tiếp tục dùng Codex.", fill=(212, 212, 216), font=font_md)
+        # Clean bottom input box with Codex 26.1215 placeholder
+        draw.rounded_rectangle([420, 915, 1480, 1005], radius=16, fill=(39, 39, 42))
+        draw.text((445, 940), "Yêu cầu thay đổi tiếp theo", fill=(161, 161, 170), font=font_md)
+
+        bgr = np.array(img)[:, :, ::-1].copy()
+        snap = backend.analyze_zones_from_image(bgr, origin_x=0, origin_y=0, capture_source="synthetic")
+        notice = cw.parse_quota_notice(snap.banner_text, cfg)
+        self.assertIsNotNone(notice, f"Modal OCR text: {snap.banner_text!r}")
+        self.assertEqual((notice.hour, notice.minute), (19, 19))
+        now = datetime.datetime(2026, 12, 21, 16, 15, 0)
+        _, wake_dt = cw.compute_wake_time(notice.hour, notice.minute, now, buffer_seconds=90)
+        self.assertEqual(wake_dt.strftime("%H:%M:%S"), "19:20:30")
+
+    def test_idle_seconds_and_skydive_excluded(self) -> None:
+        idle_s = cw.get_user_idle_seconds()
+        self.assertIsInstance(idle_s, float)
+        self.assertGreaterEqual(idle_s, 0.0)
+
+        # Ensure find_codex_window skips Skydive companion window
+        def fake_enum(cb, _lparam):
+            cb(1111, 0)
+            return True
+
+        fake_proc = mock.MagicMock()
+        fake_proc.name.return_value = "ChatGPT.exe"
+        fake_proc.exe.return_value = r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1215\app\ChatGPT.exe"
+
+        def fake_get_text(hwnd, buf, n):
+            buf.value = "Skydive"
+            return len("Skydive")
+
+        def fake_get_rect(hwnd, ptr):
+            r = ctypes.cast(ptr, ctypes.POINTER(cw.RECT)).contents
+            r.left, r.top, r.right, r.bottom = 0, 0, 1200, 800
+            return 1
+
+        import ctypes
+        with mock.patch.object(cw.user32, "EnumWindows", side_effect=fake_enum), \
+             mock.patch.object(cw.user32, "IsWindowVisible", return_value=1), \
+             mock.patch.object(cw.user32, "IsIconic", return_value=0), \
+             mock.patch.object(cw.user32, "GetWindowTextLengthW", return_value=7), \
+             mock.patch.object(cw.user32, "GetWindowTextW", side_effect=fake_get_text), \
+             mock.patch.object(cw.user32, "GetWindowRect", side_effect=fake_get_rect), \
+             mock.patch.object(cw.user32, "GetWindowThreadProcessId", side_effect=lambda h, p: setattr(ctypes.cast(p, ctypes.POINTER(cw.wintypes.DWORD)).contents, "value", 999999)), \
+             mock.patch("codex_quota_watcher.psutil.Process", return_value=fake_proc):
+            self.assertIsNone(cw.find_codex_window(cw.DEFAULT_CONFIG))
+
+    def test_read_codex_local_quota_real_schema_and_expired_window(self) -> None:
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            codex_dir = Path(tmp) / ".codex"
+            sess_dir = codex_dir / "sessions" / "2026" / "12" / "22"
+            sess_dir.mkdir(parents=True)
+            rollout = sess_dir / "rollout-2026-12-22T13-27-30-test.jsonl"
+
+            now = datetime.datetime(2026, 12, 22, 19, 55, 0)
+            future_epoch = int((now + datetime.timedelta(hours=3, minutes=39)).timestamp())
+            past_epoch = int((now - datetime.timedelta(minutes=30)).timestamp())
+            weekly_epoch = int((now + datetime.timedelta(days=5)).timestamp())
+
+            lines = [
+                json.dumps({
+                    "timestamp": "2026-12-22T12:13:17.728Z",
+                    "payload": {
+                        "rate_limits": {
+                            "limit_id": "codex",
+                            "primary": {"used_percent": 95.0, "window_minutes": 300, "resets_at": future_epoch},
+                            "secondary": {"used_percent": 59.0, "window_minutes": 10080, "resets_at": weekly_epoch},
+                            "plan_type": "plus",
+                            "rate_limit_reached_type": None,
+                        }
+                    },
+                }),
+                json.dumps({
+                    "timestamp": "2026-12-22T12:13:18.000Z",
+                    "payload": {
+                        "rate_limits": {
+                            "limit_id": "premium",
+                            "primary": None,
+                            "secondary": None,
+                            "plan_type": "plus",
+                        }
+                    },
+                }),
+            ]
+            rollout.write_text("\n".join(lines), encoding="utf-8")
+
+            # Store path with Windows extended \\?\ prefix inside state_5.sqlite
+            db = codex_dir / "state_5.sqlite"
+            con = sqlite3.connect(str(db))
+            con.execute("CREATE TABLE threads (id TEXT, rollout_path TEXT, updated_at INTEGER)")
+            con.execute("INSERT INTO threads VALUES (?, ?, ?)", ("t1", "\\\\?\\" + str(rollout), 1797941598))
+            con.commit()
+            con.close()
+
+            cfg = dict(cw.DEFAULT_CONFIG, codex_state_dir=str(codex_dir), low_quota_threshold_percent=5)
+            snap = cw.read_codex_local_quota(cfg, now=now)
+            self.assertIsNotNone(snap)
+            self.assertEqual(snap.limit_id, "codex")
+            self.assertEqual(snap.primary_used_percent, 95.0)
+            self.assertEqual(snap.primary_remaining_percent, 5.0)
+            self.assertEqual(snap.secondary_remaining_percent, 41.0)
+            self.assertFalse(snap.primary_expired)
+
+            # Threshold 5% triggers
+            trig, rdt, reason, ep = cw.evaluate_local_quota_trigger(snap, cfg, now=now, last_handled_reset_epoch=None)
+            self.assertTrue(trig)
+            self.assertIsNotNone(rdt)
+            self.assertEqual(ep, future_epoch)
+            self.assertIn("5%", reason)
+
+            # Already handled epoch -> no re-trigger
+            trig_dup, _, _, _ = cw.evaluate_local_quota_trigger(snap, cfg, now=now, last_handled_reset_epoch=future_epoch)
+            self.assertFalse(trig_dup)
+
+            # Threshold 0% -> does NOT trigger at 5% remaining
+            cfg_off = dict(cfg, low_quota_threshold_percent=0)
+            trig_off, _, _, _ = cw.evaluate_local_quota_trigger(snap, cfg_off, now=now)
+            self.assertFalse(trig_off)
+
+            # Expired window -> remaining becomes 100%, never triggers
+            rollout_exp = sess_dir / "rollout-expired.jsonl"
+            rollout_exp.write_text(json.dumps({
+                "timestamp": "2026-12-22T12:50:00.000Z",
+                "payload": {
+                    "rate_limits": {
+                        "limit_id": "codex",
+                        "primary": {"used_percent": 100.0, "window_minutes": 300, "resets_at": past_epoch},
+                        "secondary": {"used_percent": 50.0, "window_minutes": 10080, "resets_at": weekly_epoch},
+                        "plan_type": "plus",
+                    }
+                },
+            }), encoding="utf-8")
+            con = sqlite3.connect(str(db))
+            con.execute("INSERT INTO threads VALUES (?, ?, ?)", ("t2", str(rollout_exp), 1797942000))
+            con.commit()
+            con.close()
+            snap_exp = cw.read_codex_local_quota(cfg, now=now)
+            self.assertIsNotNone(snap_exp)
+            self.assertTrue(snap_exp.primary_expired)
+            self.assertEqual(snap_exp.primary_remaining_percent, 100.0)
+            trig_exp, _, _, _ = cw.evaluate_local_quota_trigger(snap_exp, cfg, now=now)
+            self.assertFalse(trig_exp)
+
+    def test_open_in_another_app_detection_vietnamese_and_ocr_noise(self) -> None:
+        self.assertTrue(cw.is_open_in_another_app("Đang mở trong ứng dụng khác\nĐóng ở đó để tiếp tục ở đây."))
+        self.assertTrue(cw.is_open_in_another_app("Dang md trong ing dung khac\nThir lai\nDong  do de tiep tuc o day."))
+        self.assertTrue(cw.is_open_in_another_app("This chat is open in another app. Close it there."))
+        self.assertFalse(cw.is_open_in_another_app("Làm việc với Codex\nToàn quyền tiếp cận"))
+
+    def test_gui_telemetry_and_threshold_controls(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.json"
+            cfg = dict(cw.DEFAULT_CONFIG)
+            cfg["history_file"] = str(Path(tmp) / "history.json")
+            cfg["log_file"] = ""
+            cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            app = cgui.CodexWatcherApp(
+                config_path=cfg_path,
+                start_engine=False,
+                start_tray=False,
+                smoke_test=True,
+            )
+            try:
+                self.assertTrue(app.local_telemetry_var.get())
+                self.assertTrue(app.auto_retry_app_lock_var.get())
+                self.assertEqual(app.threshold_seg.get(), "5%")
+
+                app._render_quota_telemetry({
+                    "available": True,
+                    "five_hour_remaining": 5.0,
+                    "five_hour_used": 95.0,
+                    "five_hour_reset_str": "23:34:01",
+                    "five_hour_expired": False,
+                    "weekly_remaining": 41.0,
+                    "weekly_used": 59.0,
+                    "weekly_reset_str": "28/12 14:19",
+                    "weekly_expired": False,
+                })
+                self.assertEqual(app.five_hour_val_lbl.cget("text"), "5%")
+                self.assertEqual(app.weekly_val_lbl.cget("text"), "41%")
+                self.assertIn("23:34:01", app.five_hour_reset_lbl.cget("text"))
+
+                app.threshold_seg.set("10%")
+                app._save_config_from_widgets()
+                saved = json.loads(cfg_path.read_text(encoding="utf-8"))
+                self.assertEqual(saved["low_quota_threshold_percent"], 10)
+            finally:
+                app.quit_app()
+
+    def test_host_codex_local_quota_smoke(self) -> None:
+        if not (Path.home() / ".codex").exists():
+            self.skipTest("No local .codex dir")
+        snap = cw.read_codex_local_quota(cw.DEFAULT_CONFIG)
+        self.assertIsNotNone(snap)
+        self.assertGreaterEqual(snap.primary_remaining_percent, 0.0)
+        self.assertLessEqual(snap.primary_remaining_percent, 100.0)
+
+    def test_preemptive_countdown_not_canceled_during_buffer_after_reset(self) -> None:
+        now = datetime.datetime(2026, 12, 22, 23, 34, 15)
+        cfg_5 = dict(cw.DEFAULT_CONFIG, enable_local_quota_telemetry=True, low_quota_threshold_percent=5)
+        cfg_0 = dict(cw.DEFAULT_CONFIG, enable_local_quota_telemetry=True, low_quota_threshold_percent=0)
+        cfg_off = dict(cw.DEFAULT_CONFIG, enable_local_quota_telemetry=False, low_quota_threshold_percent=5)
+
+        def make_snap(remaining: float, expired: bool, reached: str | None = None) -> cw.CodexQuotaSnapshot:
+            return cw.CodexQuotaSnapshot(
+                source_file="rollout.jsonl",
+                event_timestamp=now,
+                limit_id="codex",
+                plan_type="plus",
+                primary_used_percent=100.0 - remaining,
+                primary_remaining_percent=remaining,
+                primary_window_minutes=300,
+                primary_resets_at=now + (datetime.timedelta(seconds=-14) if expired else datetime.timedelta(hours=1)),
+                primary_resets_epoch=int(now.timestamp()),
+                primary_expired=expired,
+                secondary_used_percent=50.0,
+                secondary_remaining_percent=50.0,
+                secondary_window_minutes=10080,
+                secondary_resets_at=now + datetime.timedelta(days=5),
+                secondary_resets_epoch=int((now + datetime.timedelta(days=5)).timestamp()),
+                secondary_expired=False,
+                rate_limit_reached_type=reached,
+            )
+
+        # CRITICAL: Inside +90s buffer after resets_at (primary_expired=True) -> MUST NOT cancel
+        self.assertFalse(cw.should_cancel_preemptive_countdown(make_snap(100.0, expired=True), cfg_5))
+        # Still below threshold & not expired -> keep counting down
+        self.assertFalse(cw.should_cancel_preemptive_countdown(make_snap(5.0, expired=False), cfg_5))
+        # User set threshold to 0% -> cancel
+        self.assertTrue(cw.should_cancel_preemptive_countdown(make_snap(5.0, expired=False), cfg_0))
+        # Quota recovered early above threshold -> cancel
+        self.assertTrue(cw.should_cancel_preemptive_countdown(make_snap(85.0, expired=False), cfg_5))
+        # Telemetry disabled -> cancel
+        self.assertTrue(cw.should_cancel_preemptive_countdown(make_snap(5.0, expired=False), cfg_off))
+
+    def test_verify_until_success_auto_launches_closed_codex(self) -> None:
+        logger = logging.getLogger("test_auto_launch_verify")
+        fake_win = cw.WindowInfo(
+            hwnd=54321,
+            pid=9999,
+            process_name="ChatGPT.exe",
+            exe_path=r"C:\Program Files\WindowsApps\OpenAI.Codex\app\ChatGPT.exe",
+            title="ChatGPT",
+            class_name="Chrome_WidgetWin_1",
+            rect=(0, 0, 1280, 800),
+            is_minimized=False,
+        )
+        unlocked_snap = cw.ZoneSnapshot(
+            banner_text="Làm việc với Codex",
+            banner_boxes=[],
+            input_text="Làm việc với Codex",
+            input_boxes=[],
+            chat_text="Xin chào",
+            chat_boxes=[],
+            chat_thumb=np.zeros((96, 160), dtype=np.uint8),
+            capture_source="mss",
+            window_rect=(0, 0, 1280, 800),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = dict(
+                cw.DEFAULT_CONFIG,
+                history_file=str(Path(tmp) / "h.json"),
+                auto_open_codex_on_startup=True,
+                target_chat_name="",
+            )
+            engine = cw.WatcherEngine(cfg, logger, config_path=Path(tmp) / "config.json", dry_run=True)
+            ocr_backend = mock.MagicMock()
+
+            with mock.patch("codex_quota_watcher.find_codex_window", side_effect=[None, fake_win]), \
+                 mock.patch.object(engine, "ensure_target_ready", return_value=(True, "Đã mở")) as mk_ready, \
+                 mock.patch.object(engine, "_capture_zones_safe", return_value=unlocked_snap), \
+                 mock.patch.object(engine, "_sleep_interruptible", return_value="timeout"), \
+                 mock.patch("codex_quota_watcher.activate_window", return_value=True):
+                ok = engine._run_verify_until_success(ocr_backend, "23:34:01", "23:35:31", manual_trigger=False)
+
+            self.assertTrue(ok)
+            mk_ready.assert_called_once_with(launch_if_missing=True)
+
 
 if __name__ == "__main__":
     unittest.main()
