@@ -120,6 +120,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "het ludt su dung",
         "hết hạn mức sử dụng",
         "het han muc su dung",
+        "het han mfc",
+        "het han mtfc",
+        "han mfc su dung",
+        "dung het mfc",
+        "da het han",
         "dùng hết mức sử dụng",
         "dung het muc su dung",
         "dùng hết hạn mức",
@@ -134,6 +139,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "chờ đến",
         "đợi đến",
         "cho den",
+        "chd den",
         "hạn mức của bạn",
         "giới hạn mức sử dụng",
         "usage limit",
@@ -148,6 +154,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "hạn mức sử dụng",
         "hết hạn mức sử dụng",
         "het han muc su dung",
+        "het han mfc",
+        "het han mtfc",
+        "han mfc su dung",
+        "dung het mfc",
+        "da het han",
         "dùng hết mức sử dụng",
         "dung het muc su dung",
         "dùng hết hạn mức",
@@ -167,6 +178,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "chờ đến",
         "đợi đến",
         "cho den",
+        "chd den",
         "đặt lại vào",
         "đặt lại lúc",
         "thử lại vào",
@@ -360,7 +372,13 @@ RESET_COMPLETED_PHRASES = (
 
 MODAL_LOCK_PHRASES = (
     "het han muc su dung",
+    "het han mfc",
+    "het han mtfc",
+    "han mfc su dung",
+    "dung het mfc",
+    "da het han",
     "cho den",
+    "chd den",
     "doi den",
     "dung luot dat lai",
     "dat lai han muc",
@@ -394,7 +412,7 @@ def _filter_reset_completed_lines(text: str) -> str:
 
 
 TIME_ANCHORED_RE = re.compile(
-    r"(?:dat\s*lai|thu[r]?\s*lai|reset[s]?|try\s*again|available(?:\s*again)?|tiep\s*tuc|cho\s*den|doi\s*den|until)"
+    r"(?:dat\s*lai|th[ui][r]?\s*lai|reset[s]?|try\s*again|available(?:\s*again)?|tiep\s*tuc|ch[od]\s*den|d[o0d]i\s*den|until)"
     r"(?:[^\n\r]{0,28}?)"
     r"(?<!\d)(\d{1,2})\s*[:h.]\s*(\d{2})\s*(am|pm|sa|ch)?(?=\D|$)"
 )

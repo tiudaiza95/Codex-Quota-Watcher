@@ -994,6 +994,31 @@ class RapidOCREndToEndTests(unittest.TestCase):
                 alpha = np.array(pil_img)[:, :, 3]
                 self.assertGreater(int(alpha.max()), 128, f"Icon '{name}' rendered blank")
 
+    def test_rapidocr_dark_modal_noisy_mfc_and_chd_den(self) -> None:
+        cfg = dict(cw.DEFAULT_CONFIG)
+        noisy = "Ban da het han mfc su dung\nChd den 08:41 de tiep tuc."
+        n = cw.parse_quota_notice(noisy, cfg)
+        self.assertIsNotNone(n)
+        self.assertEqual((n.hour, n.minute), (8, 41))
+        self.assertTrue(cw.is_quota_locked(noisy, cfg)[0])
+
+        backend = cw.OCRBackend(cfg, logging.getLogger("test_mfc"))
+        fp = Path(r"C:\Windows\Fonts\segoeui.ttf")
+        font_lg = ImageFont.truetype(str(fp), 18) if fp.exists() else ImageFont.load_default()
+        font_md = ImageFont.truetype(str(fp), 14) if fp.exists() else ImageFont.load_default()
+        img = Image.new("RGB", (1920, 1040), color=(24, 24, 27))
+        d = ImageDraw.Draw(img)
+        d.rounded_rectangle([620, 300, 1300, 480], radius=18, fill=(39, 39, 42))
+        d.text((660, 340), "Bạn đã hết hạn mức sử dụng", fill=(244, 244, 245), font=font_lg)
+        d.text((660, 390), "Chờ đến 08:41 để tiếp tục.", fill=(244, 244, 245), font=font_md)
+        d.rounded_rectangle([420, 915, 1480, 1005], radius=16, fill=(39, 39, 42))
+        d.text((445, 940), "Làm việc với ChatGPT", fill=(150, 150, 160), font=font_md)
+
+        snap = backend.analyze_zones_from_image(np.array(img)[:, :, ::-1].copy())
+        n2 = cw.parse_quota_notice(snap.banner_text, cfg)
+        self.assertIsNotNone(n2, f"Missed noisy dark modal: {snap.banner_text!r}")
+        self.assertEqual((n2.hour, n2.minute), (8, 41))
+
 
 if __name__ == "__main__":
     unittest.main()

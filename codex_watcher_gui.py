@@ -289,6 +289,12 @@ class CodexWatcherApp(ctk.CTk):
             self.engine.start()
 
         self._poll_after_id = self.after(150, self._poll_ui_queue)
+        if self._tick_after_id is not None:
+            try:
+                self.after_cancel(self._tick_after_id)
+            except Exception:
+                pass
+            self._tick_after_id = None
         self._tick_after_id = self.after(300, self._tick_countdown_label)
 
     # ------------------------------------------------------------------ UI Build
@@ -1708,6 +1714,12 @@ class CodexWatcherApp(ctk.CTk):
             self.countdown_label.configure(text="00:00:00", text_color=IOS_GREEN)
             self.countdown_progress.configure(progress_color=IOS_GREEN)
             self.countdown_progress.set(1.0)
+        if self._tick_after_id is not None:
+            try:
+                self.after_cancel(self._tick_after_id)
+            except Exception:
+                pass
+            self._tick_after_id = None
         self._tick_after_id = self.after(300, self._tick_countdown_label)
 
     # ------------------------------------------------------------------ Overlap-aware auto-minimize
