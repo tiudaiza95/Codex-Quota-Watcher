@@ -57,6 +57,7 @@ STATUS_META: dict[str, tuple[str, str]] = {
     "STARTING": (IOS_BLUE, "Khởi động"),
     "WATCHING": (IOS_GREEN, "Đang canh"),
     "COUNTDOWN": (IOS_BLUE, "Đếm ngược"),
+    "BUFFER": (IOS_AMBER, "Đệm an toàn"),
     "UNLOCKING": (IOS_AMBER, "Chờ mở khóa"),
     "PAUSED": (IOS_SUB, "Tạm dừng"),
     "WAITING_WINDOW": (IOS_RED, "Chờ cửa sổ"),
@@ -978,6 +979,7 @@ class CodexWatcherApp(ctk.CTk):
 
         self.local_telemetry_var = ctk.BooleanVar(value=True)
         self.auto_retry_app_lock_var = ctk.BooleanVar(value=True)
+        self.auto_close_dup_var = ctk.BooleanVar(value=True)
         self._add_ios_switch_row(c_tel, "Đọc % hạn mức trực tiếp từ Codex", self.local_telemetry_var, add_sep=True)
 
         ctk.CTkLabel(
@@ -1011,7 +1013,8 @@ class CodexWatcherApp(ctk.CTk):
             justify="left",
         ).pack(anchor="w", padx=14, pady=(0, 8))
         ctk.CTkFrame(c_tel, fg_color=IOS_SEP, height=1).pack(fill="x", padx=14)
-        self._add_ios_switch_row(c_tel, "Tự bấm 'Thử lại' khi mở ở app khác", self.auto_retry_app_lock_var, add_sep=False)
+        self._add_ios_switch_row(c_tel, "Tự bấm 'Thử lại' khi mở ở app khác", self.auto_retry_app_lock_var, add_sep=True)
+        self._add_ios_switch_row(c_tel, "Tự đóng bản Codex trùng nếu bị khóa chat", self.auto_close_dup_var, add_sep=False)
 
         # Section 2: Timing & Verification
         self._add_section_header(scroll, "THỜI GIAN & XÁC NHẬN")
@@ -1150,6 +1153,7 @@ class CodexWatcherApp(ctk.CTk):
         self.tray_var.set(bool(c.get("minimize_to_tray", True)))
         self.local_telemetry_var.set(bool(c.get("enable_local_quota_telemetry", True)))
         self.auto_retry_app_lock_var.set(bool(c.get("auto_click_retry_on_app_lock", True)))
+        self.auto_close_dup_var.set(bool(c.get("auto_close_duplicate_codex_on_lock", True)))
         thr_val = int(round(float(c.get("low_quota_threshold_percent", 5))))
         thr_rev = {0: "Tắt (0%)", 5: "5%", 10: "10%", 15: "15%"}
         self.threshold_seg.set(thr_rev.get(thr_val, "5%"))
@@ -1221,6 +1225,7 @@ class CodexWatcherApp(ctk.CTk):
         c["minimize_to_tray"] = bool(self.tray_var.get())
         c["enable_local_quota_telemetry"] = bool(self.local_telemetry_var.get())
         c["auto_click_retry_on_app_lock"] = bool(self.auto_retry_app_lock_var.get())
+        c["auto_close_duplicate_codex_on_lock"] = bool(self.auto_close_dup_var.get())
         thr_map = {"Tắt (0%)": 0, "5%": 5, "10%": 10, "15%": 15}
         c["low_quota_threshold_percent"] = thr_map.get(self.threshold_seg.get(), 5)
         c["prevent_sleep"] = bool(self.sleep_var.get())
@@ -1490,15 +1495,16 @@ class CodexWatcherApp(ctk.CTk):
     def _tick_countdown_label(self) -> None:
         if self._closing:
             return
-        if self._status_code == "COUNTDOWN" and self._current_wake_dt is not None:
+        if self._status_code in ("COUNTDOWN", "BUFFER") and self._current_wake_dt is not None:
             rem = max(0.0, (self._current_wake_dt - datetime.datetime.now()).total_seconds())
             rem_i = int(rem)
             hrs = rem_i // 3600
             mins = (rem_i % 3600) // 60
             secs = rem_i % 60
-            self.countdown_label.configure(text=f"{hrs:02d}:{mins:02d}:{secs:02d}", text_color=IOS_BLUE)
+            accent = IOS_AMBER if self._status_code == "BUFFER" else IOS_BLUE
+            self.countdown_label.configure(text=f"{hrs:02d}:{mins:02d}:{secs:02d}", text_color=accent)
             frac = 1.0 if self._countdown_total_seconds <= 0 else min(1.0, max(0.0, rem / self._countdown_total_seconds))
-            self.countdown_progress.configure(progress_color=IOS_BLUE)
+            self.countdown_progress.configure(progress_color=accent)
             self.countdown_progress.set(frac)
         elif self._status_code == "UNLOCKING":
             self.countdown_label.configure(text="CHỜ MỞ", text_color=IOS_AMBER)

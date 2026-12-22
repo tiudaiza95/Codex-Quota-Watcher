@@ -432,7 +432,10 @@ class RapidOCREndToEndTests(unittest.TestCase):
     def test_discover_codex_executable_and_override(self) -> None:
         found = cw.discover_codex_executable(cw.DEFAULT_CONFIG)
         self.assertIsNotNone(found)
-        self.assertTrue(Path(found).exists(), f"Detected Codex exe does not exist: {found}")
+        is_aumid = found.lower().startswith("shell:appsfolder\\")
+        self.assertTrue(is_aumid or Path(found).exists(), f"Detected Codex launcher invalid: {found}")
+        # Must prefer native MSIX shortcut / AppsFolder over chatgpt-desktop.exe alias
+        self.assertFalse(found.lower().endswith("chatgpt-desktop.exe"), f"Should prefer MSIX launcher over alias: {found}")
 
         with tempfile.TemporaryDirectory() as tmp:
             fake_exe = Path(tmp) / "MyCodex.exe"
@@ -812,6 +815,7 @@ class RapidOCREndToEndTests(unittest.TestCase):
             try:
                 self.assertTrue(app.local_telemetry_var.get())
                 self.assertTrue(app.auto_retry_app_lock_var.get())
+                self.assertTrue(app.auto_close_dup_var.get())
                 self.assertEqual(app.threshold_seg.get(), "5%")
 
                 app._render_quota_telemetry({
@@ -830,9 +834,11 @@ class RapidOCREndToEndTests(unittest.TestCase):
                 self.assertIn("23:34:01", app.five_hour_reset_lbl.cget("text"))
 
                 app.threshold_seg.set("10%")
+                app.auto_close_dup_var.set(False)
                 app._save_config_from_widgets()
                 saved = json.loads(cfg_path.read_text(encoding="utf-8"))
                 self.assertEqual(saved["low_quota_threshold_percent"], 10)
+                self.assertFalse(saved["auto_close_duplicate_codex_on_lock"])
             finally:
                 app.quit_app()
 
@@ -924,6 +930,59 @@ class RapidOCREndToEndTests(unittest.TestCase):
 
             self.assertTrue(ok)
             mk_ready.assert_called_once_with(launch_if_missing=True)
+
+    def test_ensure_target_ready_restores_hidden_tray_window_without_launching(self) -> None:
+        logger = logging.getLogger("test_hidden_restore")
+        hidden_win = cw.WindowInfo(
+            hwnd=7777,
+            pid=5660,
+            process_name="ChatGPT.exe",
+            exe_path=r"C:\Program Files\WindowsApps\OpenAI.Codex\app\ChatGPT.exe",
+            title="ChatGPT",
+            class_name="Chrome_WidgetWin_1",
+            rect=(0, 0, 1280, 800),
+            is_minimized=False,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = dict(cw.DEFAULT_CONFIG, history_file=str(Path(tmp) / "h.json"))
+            engine = cw.WatcherEngine(cfg, logger, config_path=Path(tmp) / "config.json")
+
+            def fake_find(_cfg, include_hidden=False):
+                return hidden_win if include_hidden else None
+
+            with mock.patch("codex_quota_watcher.find_codex_window", side_effect=fake_find), \
+                 mock.patch("codex_quota_watcher.activate_window", return_value=True) as mk_act, \
+                 mock.patch("codex_quota_watcher.launch_executable") as mk_launch, \
+                 mock.patch("codex_quota_watcher.time.sleep"):
+                ok, msg = engine.ensure_target_ready(launch_if_missing=True)
+
+            self.assertTrue(ok)
+            self.assertIn("khay hệ thống", msg)
+            mk_act.assert_called_once_with(7777)
+            mk_launch.assert_not_called()
+
+    def test_cleanup_duplicate_codex_only_closes_inactive_pid(self) -> None:
+        fake_procs = [
+            {"pid": 100, "name": "ChatGPT.exe", "exe": "C:\\ChatGPT.exe", "cmdline": "C:\\ChatGPT.exe"},
+            {"pid": 200, "name": "ChatGPT.exe", "exe": "C:\\ChatGPT.exe", "cmdline": "C:\\ChatGPT.exe"},
+        ]
+        proc_100 = mock.MagicMock()
+        child_100 = mock.MagicMock()
+        proc_100.children.return_value = [child_100]
+        proc_200 = mock.MagicMock()
+
+        def fake_proc_cls(pid: int):
+            return proc_100 if pid == 100 else proc_200
+
+        with mock.patch("codex_quota_watcher.find_codex_processes", return_value=fake_procs), \
+             mock.patch("codex_quota_watcher.psutil.Process", side_effect=fake_proc_cls), \
+             mock.patch("codex_quota_watcher.psutil.wait_procs"):
+            killed = cw.cleanup_duplicate_codex_instances(200, cw.DEFAULT_CONFIG)
+
+        self.assertEqual(killed, [100])
+        child_100.terminate.assert_called_once()
+        proc_100.terminate.assert_called_once()
+        proc_200.terminate.assert_not_called()
 
 
 if __name__ == "__main__":

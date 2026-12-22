@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -66,6 +67,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "enable_local_quota_telemetry": True,
     "low_quota_threshold_percent": 5,
     "auto_click_retry_on_app_lock": True,
+    "auto_close_duplicate_codex_on_lock": True,
     "codex_state_dir": "",
     "minimize_to_tray": True,
     "prevent_sleep": True,
@@ -206,6 +208,7 @@ EXCLUDED_TERMINAL_PROCESSES = {
 ES_CONTINUOUS = 0x80000000
 ES_SYSTEM_REQUIRED = 0x00000001
 ES_DISPLAY_REQUIRED = 0x00000002
+SW_SHOW = 5
 SW_RESTORE = 9
 HWND_TOPMOST = -1
 HWND_NOTOPMOST = -2
@@ -961,31 +964,44 @@ def discover_codex_executable(config: dict[str, Any]) -> str | None:
     if target_app in ("tùy chỉnh", "tuy chinh", "custom"):
         return None
 
-    # Codex Desktop candidates
-    candidates = [
-        local_app / "Microsoft" / "WindowsApps" / "chatgpt-desktop.exe",
-        desktop_dir / "ChatGPT.lnk",
-    ]
+    # Codex Desktop candidates — prefer native MSIX activation (single-instance context with Start Menu)
+    candidates: list[str] = []
+    lnk_cand = desktop_dir / "ChatGPT.lnk"
+    if lnk_cand.exists():
+        candidates.append(str(lnk_cand))
+
     winapps_root = Path(r"C:\Program Files\WindowsApps")
+    winapps_exes: list[Path] = []
     if winapps_root.exists():
         try:
             for pkg_dir in sorted(winapps_root.glob("OpenAI.Codex_*"), reverse=True):
-                exe = pkg_dir / "app" / "ChatGPT.exe"
-                candidates.append(exe)
+                parts = pkg_dir.name.split("_")
+                if len(parts) >= 2:
+                    suffix = parts[-1]
+                    candidates.append(f"shell:AppsFolder\\OpenAI.Codex_{suffix}!App")
+                winapps_exes.append(pkg_dir / "app" / "ChatGPT.exe")
         except Exception:
             pass
 
+    candidates.append(str(local_app / "Microsoft" / "WindowsApps" / "chatgpt-desktop.exe"))
+    candidates.extend(str(p) for p in winapps_exes)
+
     for cand in candidates:
+        if cand.lower().startswith("shell:appsfolder\\"):
+            return cand
         try:
-            if cand.exists():
-                return str(cand)
+            if Path(cand).exists():
+                return cand
         except Exception:
             continue
     return None
 
 
 def launch_executable(exe_path: str) -> None:
-    """Launch target Windows executable or .lnk shortcut cleanly without a console window."""
+    """Launch target Windows executable, .lnk shortcut, or MSIX AppsFolder AUMID cleanly."""
+    if exe_path.lower().startswith("shell:appsfolder\\"):
+        subprocess.Popen(["explorer.exe", exe_path])
+        return
     os.startfile(exe_path)
 
 
@@ -1055,7 +1071,38 @@ def resolve_target_config(config: dict[str, Any]) -> tuple[list[str], list[str],
     )
 
 
-def find_codex_window(config: dict[str, Any]) -> WindowInfo | None:
+def cleanup_duplicate_codex_instances(active_pid: int, config: dict[str, Any]) -> list[int]:
+    """Close duplicate main Codex/ChatGPT processes that hold conflicting thread-writer-locks."""
+    target_app = str(config.get("target_app") or "Codex").strip().lower()
+    if target_app != "codex":
+        return []
+    proc_names = list(config.get("process_names") or DEFAULT_CONFIG["process_names"])
+    procs = find_codex_processes(proc_names)
+    pids = {int(p["pid"]) for p in procs}
+    if len(pids) < 2 or int(active_pid) not in pids:
+        return []
+
+    killed: list[int] = []
+    for pid in sorted(pids):
+        if pid == int(active_pid):
+            continue
+        try:
+            parent = psutil.Process(pid)
+            children = parent.children(recursive=True)
+            for ch in children:
+                try:
+                    ch.terminate()
+                except Exception:
+                    pass
+            parent.terminate()
+            psutil.wait_procs(children + [parent], timeout=2.5)
+            killed.append(pid)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+    return killed
+
+
+def find_codex_window(config: dict[str, Any], include_hidden: bool = False) -> WindowInfo | None:
     """Locate the target Desktop window (Codex, Antigravity, or Custom) on the current desktop."""
     own_pid = os.getpid()
     raw_proc_names, raw_title_kws, _, custom_filter = resolve_target_config(config)
@@ -1067,7 +1114,8 @@ def find_codex_window(config: dict[str, Any]) -> WindowInfo | None:
     EnumProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
     def enum_cb(hwnd: int, _lparam: int) -> bool:
-        if not user32.IsWindowVisible(hwnd):
+        is_vis = bool(user32.IsWindowVisible(hwnd))
+        if not is_vis and not include_hidden:
             return True
         pid_val = wintypes.DWORD()
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_val))
@@ -1103,12 +1151,17 @@ def find_codex_window(config: dict[str, Any]) -> WindowInfo | None:
         width = rect.right - rect.left
         height = rect.bottom - rect.top
         is_min = bool(user32.IsIconic(hwnd))
-        if not is_min and (width < 200 or height < 200):
+        title_lower = title.lower()
+        if not is_vis:
+            if cls_name != "Chrome_WidgetWin_1" or not (
+                title_lower in ("chatgpt", "codex") or "codex" in title_lower
+            ):
+                return True
+        elif not is_min and (width < 200 or height < 200):
             return True
 
         score = 0
         exe_lower = exe_path.lower()
-        title_lower = title.lower()
         if title_lower == "skydive":
             return True
         if target_app in ("tùy chỉnh", "tuy chinh", "custom"):
@@ -1135,6 +1188,8 @@ def find_codex_window(config: dict[str, Any]) -> WindowInfo | None:
 
         if "codex" in title_lower or title_lower == "chatgpt":
             score += 20
+        if is_vis:
+            score += 15
         if not is_min:
             score += 5
         if width > 0 and height > 0:
@@ -1168,9 +1223,12 @@ find_target_window = find_codex_window
 
 
 def activate_window(hwnd: int) -> bool:
-    """Restore and bring target window to foreground."""
+    """Restore (including hidden-to-tray) and bring target window to foreground."""
     if not hwnd or not user32.IsWindow(hwnd):
         return False
+    if not user32.IsWindowVisible(hwnd):
+        user32.ShowWindow(hwnd, SW_SHOW)
+        time.sleep(0.15)
     if user32.IsIconic(hwnd):
         user32.ShowWindow(hwnd, SW_RESTORE)
         time.sleep(0.2)
@@ -2726,13 +2784,22 @@ class WatcherEngine:
             self.keep_awake.release_display_hold(keep_system=bool(cfg.get("prevent_sleep", True)))
 
     def ensure_target_ready(self, launch_if_missing: bool = True) -> tuple[bool, str]:
-        """Restore/focus target window if running, or launch executable and wait until window opens."""
+        """Restore/focus target window (including hidden-to-tray), or launch cleanly if missing."""
         cfg = self._get_cfg()
         app_name = str(cfg.get("target_app") or "Codex")
-        win = find_codex_window(cfg)
+        win = find_codex_window(cfg, include_hidden=False)
         if win:
             activate_window(win.hwnd)
             return True, f"Đã khôi phục và đưa cửa sổ '{win.title}' lên phía trước."
+
+        hidden_win = find_codex_window(cfg, include_hidden=True)
+        if hidden_win:
+            activate_window(hidden_win.hwnd)
+            time.sleep(0.6)
+            return (
+                True,
+                f"Đã khôi phục cửa sổ '{hidden_win.title}' từ khay hệ thống (không tạo tiến trình trùng).",
+            )
 
         if not launch_if_missing:
             return False, f"Không tìm thấy cửa sổ {app_name} trên desktop hiện tại."
@@ -2963,6 +3030,24 @@ class WatcherEngine:
                             recap = self._capture_zones_safe(ocr_backend, cfg, prefer_mss=True, keep_display_held=True)
                             if recap:
                                 pre = recap
+                    if is_open_in_another_app(pre.banner_text) and cfg.get("auto_close_duplicate_codex_on_lock", True):
+                        killed = cleanup_duplicate_codex_instances(win.pid, cfg)
+                        if killed:
+                            self._log(
+                                "INFO",
+                                f"[Bước A - Lần #{attempt}] Phát hiện ChatGPT.exe chạy trùng (PID {killed}) gây giữ khóa -> đã đóng bản trùng, thử bấm 'Thử lại'...",
+                            )
+                            time.sleep(1.5)
+                            retry_boxes_2 = ocr_backend.find_matching_boxes(
+                                pre.banner_boxes, ["Thử lại", "Thir lai", "Retry"], exact_short=True
+                            )
+                            if retry_boxes_2:
+                                rb2 = max(retry_boxes_2, key=lambda b: b.top_screen)
+                                pyautogui.click(rb2.cx_screen, rb2.cy_screen)
+                                time.sleep(2.0)
+                            recap2 = self._capture_zones_safe(ocr_backend, cfg, prefer_mss=True, keep_display_held=True)
+                            if recap2:
+                                pre = recap2
                     if is_open_in_another_app(pre.banner_text):
                         self._log(
                             "WARNING",
@@ -3178,6 +3263,7 @@ class WatcherEngine:
                 locked_now, lock_reason_now = is_quota_locked(snap.banner_text, cfg) if snap else (False, "")
                 self._record_diagnostic(snap, win_now, notice, locked_now, lock_reason_now)
 
+                reset_dt: datetime.datetime | None = None
                 active_reset_epoch: int | None = None
                 is_preemptive_threshold = False
 
@@ -3297,12 +3383,20 @@ class WatcherEngine:
                         woke_before_reset = True
                         self._wake_display_if_needed(cfg, f"trước giờ hồi quota {int(wake_before_s)}s", force=True)
                     self._apply_keep_awake(force_display_on=woke_before_reset)
-                    self._status(
-                        "COUNTDOWN",
-                        "Đang đếm ngược hồi quota",
-                        f"Hồi lúc {reset_str} • Bắt đầu kiểm tra lúc {wake_str}",
-                        wake_dt,
-                    )
+                    if reset_dt is not None and datetime.datetime.now() >= reset_dt:
+                        self._status(
+                            "BUFFER",
+                            "Đang chờ đệm an toàn",
+                            f"Đã qua giờ hồi {reset_str} • Chờ +{buffer_seconds}s buffer (bấm 'Gửi ngay' để gửi luôn)",
+                            wake_dt,
+                        )
+                    else:
+                        self._status(
+                            "COUNTDOWN",
+                            "Đang đếm ngược hồi quota",
+                            f"Hồi lúc {reset_str} • Bắt đầu kiểm tra lúc {wake_str}",
+                            wake_dt,
+                        )
                     self._sleep_interruptible(min(1.0, rem), break_on_pause=True)
 
                 if self._stop_event.is_set():
