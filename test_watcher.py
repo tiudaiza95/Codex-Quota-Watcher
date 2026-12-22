@@ -984,6 +984,16 @@ class RapidOCREndToEndTests(unittest.TestCase):
         proc_100.terminate.assert_called_once()
         proc_200.terminate.assert_not_called()
 
+    def test_ios_vector_icons_render_non_empty(self) -> None:
+        for name in cgui.IOS_ICON_NAMES:
+            with self.subTest(icon=name):
+                ctk_img = cgui.make_ios_icon(name, "#0A84FF", size=20)
+                self.assertEqual(ctk_img.cget("size"), (20, 20))
+                pil_img = ctk_img._light_image
+                self.assertEqual(pil_img.size, (20, 20))
+                alpha = np.array(pil_img)[:, :, 3]
+                self.assertGreater(int(alpha.max()), 128, f"Icon '{name}' rendered blank")
+
 
 if __name__ == "__main__":
     unittest.main()

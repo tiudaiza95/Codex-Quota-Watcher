@@ -7,6 +7,7 @@ import ctypes
 from ctypes import wintypes
 import datetime
 import json
+import math
 from pathlib import Path
 import queue
 import sys
@@ -18,7 +19,7 @@ from typing import Any
 import winsound
 
 import customtkinter as ctk
-from PIL import Image
+from PIL import Image, ImageDraw
 import pystray
 
 import codex_quota_watcher as cw
@@ -52,6 +53,108 @@ IOS_TEXT = "#FFFFFF"
 IOS_TEXT_SOFT = "#E5E5EA"
 IOS_SUB = "#8E8E93"
 IOS_MUTED = "#636366"
+IOS_BORDER_SUBTLE = "#28282B"
+IOS_CYAN = "#64D2FF"
+
+IOS_ICON_NAMES = (
+    "chevron_down",
+    "chevron_right",
+    "pin",
+    "pause",
+    "play",
+    "scan",
+    "send",
+    "open_app",
+    "tab_home",
+    "tab_prompt",
+    "tab_history",
+    "tab_settings",
+)
+
+
+def _draw_rounded_cap(draw: ImageDraw.ImageDraw, x: float, y: float, r: float, color: str) -> None:
+    draw.ellipse((x - r, y - r, x + r, y + r), fill=color)
+
+
+def _draw_thick_polyline(
+    draw: ImageDraw.ImageDraw,
+    pts: list[tuple[float, float]],
+    color: str,
+    width: float,
+    closed: bool = False,
+) -> None:
+    w_int = max(1, int(round(width)))
+    r = width / 2.0
+    seq = list(pts) + ([pts[0]] if closed else [])
+    for i in range(len(seq) - 1):
+        draw.line([seq[i], seq[i + 1]], fill=color, width=w_int)
+    for x, y in pts:
+        _draw_rounded_cap(draw, x, y, r, color)
+
+
+def make_ios_icon(name: str, color: str, size: int = 20) -> ctk.CTkImage:
+    """Render a crisp 4x-supersampled SF-Symbol-inspired vector icon as a CTkImage."""
+    scale = 4
+    s = size * scale
+    img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    stroke = max(2.0, s * 0.095)
+
+    def P(nx: float, ny: float) -> tuple[float, float]:
+        return (nx * s, ny * s)
+
+    if name == "chevron_down":
+        _draw_thick_polyline(draw, [P(0.24, 0.38), P(0.50, 0.64), P(0.76, 0.38)], color, stroke * 1.05)
+    elif name == "chevron_right":
+        _draw_thick_polyline(draw, [P(0.38, 0.24), P(0.64, 0.50), P(0.38, 0.76)], color, stroke * 1.1)
+    elif name == "pin":
+        # Monochrome SF-Symbol pushpin: head, tapered shaft, collar crossbar, needle
+        draw.rounded_rectangle([0.34 * s, 0.14 * s, 0.66 * s, 0.27 * s], radius=0.05 * s, fill=color)
+        draw.polygon([P(0.39, 0.26), P(0.61, 0.26), P(0.64, 0.52), P(0.36, 0.52)], fill=color)
+        _draw_thick_polyline(draw, [P(0.24, 0.54), P(0.76, 0.54)], color, stroke * 1.05)
+        _draw_thick_polyline(draw, [P(0.50, 0.54), P(0.50, 0.87)], color, stroke * 0.95)
+    elif name == "pause":
+        rad = 0.06 * s
+        draw.rounded_rectangle([0.30 * s, 0.21 * s, 0.43 * s, 0.79 * s], radius=rad, fill=color)
+        draw.rounded_rectangle([0.57 * s, 0.21 * s, 0.70 * s, 0.79 * s], radius=rad, fill=color)
+    elif name == "play":
+        tri = [P(0.32, 0.21), P(0.76, 0.50), P(0.32, 0.79)]
+        draw.polygon(tri, fill=color)
+        _draw_thick_polyline(draw, tri, color, stroke * 0.7, closed=True)
+    elif name == "scan":
+        draw.ellipse([0.16 * s, 0.16 * s, 0.68 * s, 0.68 * s], outline=color, width=max(1, int(round(stroke))))
+        _draw_thick_polyline(draw, [P(0.62, 0.62), P(0.84, 0.84)], color, stroke * 1.05)
+    elif name == "send":
+        _draw_thick_polyline(draw, [P(0.23, 0.77), P(0.74, 0.26)], color, stroke)
+        _draw_thick_polyline(draw, [P(0.38, 0.26), P(0.74, 0.26), P(0.74, 0.62)], color, stroke)
+    elif name == "open_app":
+        _draw_thick_polyline(draw, [P(0.52, 0.24), P(0.22, 0.24), P(0.22, 0.78), P(0.76, 0.78), P(0.76, 0.48)], color, stroke * 0.95)
+        _draw_thick_polyline(draw, [P(0.46, 0.54), P(0.80, 0.20)], color, stroke * 0.95)
+        _draw_thick_polyline(draw, [P(0.56, 0.20), P(0.80, 0.20), P(0.80, 0.44)], color, stroke * 0.95)
+    elif name == "tab_home":
+        _draw_thick_polyline(draw, [P(0.16, 0.48), P(0.50, 0.18), P(0.84, 0.48)], color, stroke)
+        _draw_thick_polyline(draw, [P(0.25, 0.43), P(0.25, 0.82), P(0.75, 0.82), P(0.75, 0.43)], color, stroke)
+        _draw_thick_polyline(draw, [P(0.43, 0.82), P(0.43, 0.60), P(0.57, 0.60), P(0.57, 0.82)], color, stroke * 0.85)
+    elif name == "tab_prompt":
+        _draw_thick_polyline(draw, [P(0.56, 0.22), P(0.22, 0.22), P(0.22, 0.80), P(0.80, 0.80), P(0.80, 0.46)], color, stroke * 0.92)
+        _draw_thick_polyline(draw, [P(0.44, 0.56), P(0.82, 0.18)], color, stroke * 1.05)
+    elif name == "tab_history":
+        draw.ellipse([0.15 * s, 0.15 * s, 0.85 * s, 0.85 * s], outline=color, width=max(1, int(round(stroke))))
+        _draw_thick_polyline(draw, [P(0.50, 0.30), P(0.50, 0.52), P(0.66, 0.61)], color, stroke * 0.95)
+    elif name == "tab_settings":
+        cx, cy = 0.50 * s, 0.50 * s
+        for i in range(8):
+            ang = i * (math.pi / 4.0)
+            x1 = cx + math.cos(ang) * 0.25 * s
+            y1 = cy + math.sin(ang) * 0.25 * s
+            x2 = cx + math.cos(ang) * 0.37 * s
+            y2 = cy + math.sin(ang) * 0.37 * s
+            _draw_thick_polyline(draw, [(x1, y1), (x2, y2)], color, stroke * 1.25)
+        draw.ellipse([0.23 * s, 0.23 * s, 0.77 * s, 0.77 * s], outline=color, width=max(1, int(round(stroke * 1.05))))
+        draw.ellipse([0.39 * s, 0.39 * s, 0.61 * s, 0.61 * s], outline=color, width=max(1, int(round(stroke * 0.85))))
+
+    small = img.resize((size, size), resample=Image.Resampling.LANCZOS)
+    return ctk.CTkImage(light_image=small, dark_image=small, size=(size, size))
 
 STATUS_META: dict[str, tuple[str, str]] = {
     "STARTING": (IOS_BLUE, "Khởi động"),
@@ -195,7 +298,29 @@ class CodexWatcherApp(ctk.CTk):
     def _font(self, size: int, weight: str = "normal", family: str = "Segoe UI") -> ctk.CTkFont:
         return ctk.CTkFont(family=family, size=size, weight=weight)
 
+    def _build_icons(self) -> None:
+        self._icons: dict[str, ctk.CTkImage] = {
+            "chevron_down": make_ios_icon("chevron_down", IOS_TEXT_SOFT, size=18),
+            "chevron_right_blue": make_ios_icon("chevron_right", IOS_BLUE, size=13),
+            "pin_idle": make_ios_icon("pin", IOS_TEXT_SOFT, size=16),
+            "pin_active": make_ios_icon("pin", IOS_TEXT, size=16),
+            "pause_dark": make_ios_icon("pause", "#000000", size=18),
+            "play_dark": make_ios_icon("play", "#000000", size=18),
+            "scan_blue": make_ios_icon("scan", IOS_BLUE, size=20),
+            "send_green": make_ios_icon("send", IOS_GREEN, size=20),
+            "open_white": make_ios_icon("open_app", IOS_TEXT, size=20),
+            "tab_home_on": make_ios_icon("tab_home", IOS_BLUE, size=18),
+            "tab_home_off": make_ios_icon("tab_home", IOS_SUB, size=18),
+            "tab_prompt_on": make_ios_icon("tab_prompt", IOS_BLUE, size=18),
+            "tab_prompt_off": make_ios_icon("tab_prompt", IOS_SUB, size=18),
+            "tab_history_on": make_ios_icon("tab_history", IOS_BLUE, size=18),
+            "tab_history_off": make_ios_icon("tab_history", IOS_SUB, size=18),
+            "tab_settings_on": make_ios_icon("tab_settings", IOS_BLUE, size=18),
+            "tab_settings_off": make_ios_icon("tab_settings", IOS_SUB, size=18),
+        }
+
     def _build_ui(self) -> None:
+        self._build_icons()
         self.grid_rowconfigure(0, weight=1)
         self.grid_columnconfigure(0, weight=1)
 
@@ -237,21 +362,23 @@ class CodexWatcherApp(ctk.CTk):
 
         self._nav_buttons: dict[str, ctk.CTkButton] = {}
         nav_items = [
-            ("home", "●\nTrang chủ"),
-            ("prompt", "✎\nPrompt"),
-            ("history", "≡\nLịch sử"),
-            ("settings", "⚙\nCài đặt"),
+            ("home", "Trang chủ"),
+            ("prompt", "Prompt"),
+            ("history", "Lịch sử"),
+            ("settings", "Cài đặt"),
         ]
         for idx, (key, label) in enumerate(nav_items):
             btn = ctk.CTkButton(
                 dock_inner,
                 text=label,
-                height=44,
+                image=self._icons[f"tab_{key}_off"],
+                compound="top",
+                height=46,
                 corner_radius=12,
                 fg_color="transparent",
-                hover_color=IOS_CARD,
+                hover_color="#1F1F22",
                 text_color=IOS_SUB,
-                font=self._font(11, "bold"),
+                font=self._font(10, "bold"),
                 command=lambda k=key: self._switch_tab(k),
             )
             btn.grid(row=0, column=idx, sticky="nsew", padx=2)
@@ -268,9 +395,9 @@ class CodexWatcherApp(ctk.CTk):
                 frame.grid_forget()
         for name, btn in self._nav_buttons.items():
             if name == key:
-                btn.configure(text_color=IOS_BLUE, fg_color="#1A2636")
+                btn.configure(text_color=IOS_BLUE, fg_color="transparent", image=self._icons[f"tab_{name}_on"])
             else:
-                btn.configure(text_color=IOS_SUB, fg_color="transparent")
+                btn.configure(text_color=IOS_SUB, fg_color="transparent", image=self._icons[f"tab_{name}_off"])
 
     def _show_toast(self, text: str, color: str = IOS_GREEN) -> None:
         if self._closing:
@@ -322,28 +449,30 @@ class CodexWatcherApp(ctk.CTk):
 
         self.pin_btn = ctk.CTkButton(
             icon_bar,
-            text="📌",
-            width=36,
-            height=36,
-            corner_radius=18,
+            text="",
+            image=self._icons["pin_idle"],
+            width=34,
+            height=34,
+            corner_radius=17,
             fg_color=IOS_CARD,
             hover_color=IOS_ELEVATED,
-            text_color=IOS_TEXT_SOFT,
-            font=self._font(14),
+            border_width=1,
+            border_color=IOS_BORDER_SUBTLE,
             command=self._toggle_always_on_top,
         )
         self.pin_btn.pack(side="left", padx=(0, 6))
 
         self.tray_btn = ctk.CTkButton(
             icon_bar,
-            text="⌄",
-            width=36,
-            height=36,
-            corner_radius=18,
+            text="",
+            image=self._icons["chevron_down"],
+            width=34,
+            height=34,
+            corner_radius=17,
             fg_color=IOS_CARD,
             hover_color=IOS_ELEVATED,
-            text_color=IOS_TEXT_SOFT,
-            font=self._font(18, "bold"),
+            border_width=1,
+            border_color=IOS_BORDER_SUBTLE,
             command=self._hide_to_tray,
         )
         self.tray_btn.pack(side="left")
@@ -354,14 +483,20 @@ class CodexWatcherApp(ctk.CTk):
             fg_color=IOS_CARD,
             corner_radius=20,
             border_width=1,
-            border_color=IOS_SEP,
+            border_color=IOS_BORDER_SUBTLE,
         )
         hero.pack(fill="x", padx=14, pady=(0, 8))
 
         top_row = ctk.CTkFrame(hero, fg_color="transparent")
         top_row.pack(fill="x", padx=12, pady=(10, 2))
 
-        status_pill = ctk.CTkFrame(top_row, fg_color=IOS_ELEVATED, corner_radius=12)
+        status_pill = ctk.CTkFrame(
+            top_row,
+            fg_color=IOS_ELEVATED,
+            corner_radius=12,
+            border_width=1,
+            border_color="#38383A",
+        )
         status_pill.pack(side="left")
         self.dot_label = ctk.CTkLabel(
             status_pill,
@@ -379,35 +514,54 @@ class CodexWatcherApp(ctk.CTk):
         )
         self.status_label.pack(side="left", padx=(0, 9), pady=3)
 
-        self.target_badge = ctk.CTkLabel(
+        self.mode_pill = ctk.CTkLabel(
+            top_row,
+            text="Telemetry + OCR",
+            font=self._font(10, "bold"),
+            text_color=IOS_CYAN,
+            fg_color="#162230",
+            corner_radius=10,
+            padx=8,
+            pady=3,
+        )
+        self.mode_pill.pack(side="right")
+
+        target_pill_wrap = ctk.CTkFrame(
             hero,
-            text="Mục tiêu: Codex • Chế độ OCR",
-            font=self._font(10),
-            text_color=IOS_BLUE,
             fg_color="#122133",
             corner_radius=10,
+            border_width=1,
+            border_color="#1E3A5F",
+        )
+        target_pill_wrap.pack(anchor="w", padx=12, pady=(5, 1))
+        self.target_badge = ctk.CTkLabel(
+            target_pill_wrap,
+            text="Mục tiêu: Codex • Chế độ OCR",
+            font=self._font(10, "bold"),
+            text_color=IOS_BLUE,
+            fg_color="transparent",
             padx=9,
             pady=2,
         )
-        self.target_badge.pack(anchor="w", padx=12, pady=(3, 1))
+        self.target_badge.pack()
 
         self.countdown_label = ctk.CTkLabel(
             hero,
             text="00:00:00",
-            font=self._font(36, "bold", family="Consolas"),
+            font=self._font(38, "bold", family="Consolas"),
             text_color=IOS_GREEN,
         )
-        self.countdown_label.pack(pady=(4, 2))
+        self.countdown_label.pack(pady=(5, 2))
 
         self.countdown_progress = ctk.CTkProgressBar(
             hero,
-            height=5,
-            corner_radius=3,
-            fg_color=IOS_ELEVATED,
+            height=4,
+            corner_radius=2,
+            fg_color="#2A2A2E",
             progress_color=IOS_GREEN,
         )
         self.countdown_progress.set(1.0)
-        self.countdown_progress.pack(fill="x", padx=16, pady=(0, 5))
+        self.countdown_progress.pack(fill="x", padx=16, pady=(0, 6))
 
         self.subtitle_label = ctk.CTkLabel(
             hero,
@@ -420,13 +574,20 @@ class CodexWatcherApp(ctk.CTk):
         self.subtitle_label.pack(padx=12, pady=(0, 8))
 
         # Live 5-hour & Weekly Quota Telemetry Strip
-        quota_strip = ctk.CTkFrame(hero, fg_color=IOS_INSET, corner_radius=14)
+        quota_strip = ctk.CTkFrame(
+            hero,
+            fg_color=IOS_INSET,
+            corner_radius=14,
+            border_width=1,
+            border_color="#262629",
+        )
         quota_strip.pack(fill="x", padx=12, pady=(0, 8))
         quota_strip.grid_columnconfigure(0, weight=1)
-        quota_strip.grid_columnconfigure(1, weight=1)
+        quota_strip.grid_columnconfigure(1, weight=0)
+        quota_strip.grid_columnconfigure(2, weight=1)
 
         q5 = ctk.CTkFrame(quota_strip, fg_color="transparent")
-        q5.grid(row=0, column=0, padx=(10, 6), pady=8, sticky="ew")
+        q5.grid(row=0, column=0, padx=(10, 8), pady=8, sticky="ew")
         q5_top = ctk.CTkFrame(q5, fg_color="transparent")
         q5_top.pack(fill="x")
         ctk.CTkLabel(q5_top, text="Hạn mức 5 giờ", font=self._font(10, "bold"), text_color=IOS_SUB).pack(side="left")
@@ -434,12 +595,14 @@ class CodexWatcherApp(ctk.CTk):
         self.five_hour_val_lbl.pack(side="right")
         self.five_hour_bar = ctk.CTkProgressBar(q5, height=5, corner_radius=3, fg_color=IOS_ELEVATED, progress_color=IOS_GREEN)
         self.five_hour_bar.set(0.0)
-        self.five_hour_bar.pack(fill="x", pady=(3, 2))
+        self.five_hour_bar.pack(fill="x", pady=(4, 3))
         self.five_hour_reset_lbl = ctk.CTkLabel(q5, text="Hồi: —", font=self._font(10), text_color=IOS_MUTED, anchor="w")
         self.five_hour_reset_lbl.pack(fill="x")
 
+        ctk.CTkFrame(quota_strip, fg_color="#262629", width=1).grid(row=0, column=1, sticky="ns", pady=9)
+
         qw = ctk.CTkFrame(quota_strip, fg_color="transparent")
-        qw.grid(row=0, column=1, padx=(6, 10), pady=8, sticky="ew")
+        qw.grid(row=0, column=2, padx=(8, 10), pady=8, sticky="ew")
         qw_top = ctk.CTkFrame(qw, fg_color="transparent")
         qw_top.pack(fill="x")
         ctk.CTkLabel(qw_top, text="Hạn mức tuần", font=self._font(10, "bold"), text_color=IOS_SUB).pack(side="left")
@@ -447,7 +610,7 @@ class CodexWatcherApp(ctk.CTk):
         self.weekly_val_lbl.pack(side="right")
         self.weekly_bar = ctk.CTkProgressBar(qw, height=5, corner_radius=3, fg_color=IOS_ELEVATED, progress_color=IOS_BLUE)
         self.weekly_bar.set(0.0)
-        self.weekly_bar.pack(fill="x", pady=(3, 2))
+        self.weekly_bar.pack(fill="x", pady=(4, 3))
         self.weekly_reset_lbl = ctk.CTkLabel(qw, text="Hồi: —", font=self._font(10), text_color=IOS_MUTED, anchor="w")
         self.weekly_reset_lbl.pack(fill="x")
 
@@ -456,32 +619,36 @@ class CodexWatcherApp(ctk.CTk):
         metrics_row.grid_columnconfigure(0, weight=1)
         metrics_row.grid_columnconfigure(1, weight=1)
 
+        sess_wrap = ctk.CTkFrame(metrics_row, fg_color=IOS_INSET, corner_radius=10, border_width=1, border_color="#262629")
+        sess_wrap.grid(row=0, column=0, padx=(0, 4), sticky="ew")
         self.session_pill = ctk.CTkLabel(
-            metrics_row,
+            sess_wrap,
             text="Phiên: 0 / 10",
             font=self._font(11, "bold"),
-            fg_color=IOS_INSET,
+            fg_color="transparent",
             text_color=IOS_TEXT_SOFT,
-            corner_radius=10,
-            height=28,
+            height=26,
         )
-        self.session_pill.grid(row=0, column=0, padx=(0, 4), sticky="ew")
+        self.session_pill.pack(fill="x", padx=6, pady=1)
 
+        today_wrap = ctk.CTkFrame(metrics_row, fg_color=IOS_INSET, corner_radius=10, border_width=1, border_color="#262629")
+        today_wrap.grid(row=0, column=1, padx=(4, 0), sticky="ew")
         self.today_pill = ctk.CTkLabel(
-            metrics_row,
+            today_wrap,
             text="Hôm nay: 0 lần",
             font=self._font(11, "bold"),
-            fg_color=IOS_INSET,
+            fg_color="transparent",
             text_color=IOS_GREEN,
-            corner_radius=10,
-            height=28,
+            height=26,
         )
-        self.today_pill.grid(row=0, column=1, padx=(4, 0), sticky="ew")
+        self.today_pill.pack(fill="x", padx=6, pady=1)
 
         # Primary Action Pill CTA
         self.toggle_btn = ctk.CTkButton(
             page,
-            text="⏸   Tạm dừng canh",
+            text="  Tạm dừng canh",
+            image=self._icons["pause_dark"],
+            compound="left",
             height=44,
             corner_radius=22,
             fg_color=IOS_AMBER,
@@ -500,13 +667,15 @@ class CodexWatcherApp(ctk.CTk):
 
         self.scan_btn = ctk.CTkButton(
             tiles,
-            text="○\nQuét ngay",
-            height=62,
+            text="Quét ngay",
+            image=self._icons["scan_blue"],
+            compound="top",
+            height=66,
             corner_radius=16,
             fg_color=IOS_CARD,
             hover_color=IOS_ELEVATED,
             border_width=1,
-            border_color=IOS_SEP,
+            border_color="#2A2A2E",
             text_color=IOS_BLUE,
             font=self._font(11, "bold"),
             command=self._on_scan_now,
@@ -515,13 +684,15 @@ class CodexWatcherApp(ctk.CTk):
 
         self.send_btn = ctk.CTkButton(
             tiles,
-            text="↗\nGửi ngay",
-            height=62,
+            text="Gửi ngay",
+            image=self._icons["send_green"],
+            compound="top",
+            height=66,
             corner_radius=16,
             fg_color=IOS_CARD,
             hover_color=IOS_ELEVATED,
             border_width=1,
-            border_color=IOS_SEP,
+            border_color="#2A2A2E",
             text_color=IOS_GREEN,
             font=self._font(11, "bold"),
             command=self._on_send_now,
@@ -530,13 +701,15 @@ class CodexWatcherApp(ctk.CTk):
 
         self.focus_btn = ctk.CTkButton(
             tiles,
-            text="►\nMở Codex",
-            height=62,
+            text="Mở Codex",
+            image=self._icons["open_white"],
+            compound="top",
+            height=66,
             corner_radius=16,
             fg_color=IOS_CARD,
             hover_color=IOS_ELEVATED,
             border_width=1,
-            border_color=IOS_SEP,
+            border_color="#2A2A2E",
             text_color=IOS_TEXT,
             font=self._font(11, "bold"),
             command=self._on_focus_target,
@@ -549,7 +722,7 @@ class CodexWatcherApp(ctk.CTk):
             fg_color=IOS_CARD,
             corner_radius=16,
             border_width=1,
-            border_color=IOS_SEP,
+            border_color=IOS_BORDER_SUBTLE,
         )
         recent.pack(fill="both", expand=True, padx=14, pady=(0, 8))
 
@@ -564,14 +737,16 @@ class CodexWatcherApp(ctk.CTk):
 
         ctk.CTkButton(
             rec_hdr,
-            text="Chẩn đoán OCR ›",
+            text="Chẩn đoán OCR",
+            image=self._icons["chevron_right_blue"],
+            compound="right",
             height=24,
-            width=112,
+            width=118,
             corner_radius=12,
-            fg_color=IOS_ELEVATED,
-            hover_color=IOS_HOVER,
+            fg_color="#1A2636",
+            hover_color="#223347",
             text_color=IOS_BLUE,
-            font=self._font(11, "bold"),
+            font=self._font(10, "bold"),
             command=self._jump_to_diagnostics,
         ).pack(side="right")
 
@@ -595,16 +770,16 @@ class CodexWatcherApp(ctk.CTk):
         )
         self.recent_sub_lbl.pack(fill="x", padx=14, pady=(0, 8))
 
-        ctk.CTkFrame(recent, fg_color=IOS_SEP, height=1).pack(fill="x", padx=14, pady=4)
-
+        self.awake_pill_wrap = ctk.CTkFrame(recent, fg_color="#112217", corner_radius=10)
+        self.awake_pill_wrap.pack(fill="x", padx=12, pady=(2, 10))
         self.awake_indicator = ctk.CTkLabel(
-            recent,
+            self.awake_pill_wrap,
             text="Chống Sleep: BẬT • Tắt màn khi chờ",
             font=self._font(11, "bold"),
             text_color=IOS_GREEN,
             anchor="w",
         )
-        self.awake_indicator.pack(fill="x", padx=14, pady=(4, 10))
+        self.awake_indicator.pack(fill="x", padx=10, pady=6)
 
         return page
 
@@ -912,23 +1087,25 @@ class CodexWatcherApp(ctk.CTk):
         c_app = self._make_group_card(scroll)
 
         row_app = ctk.CTkFrame(c_app, fg_color="transparent")
-        row_app.pack(fill="x", padx=14, pady=(10, 8))
-        ctk.CTkLabel(row_app, text="Ứng dụng", font=self._font(13), text_color=IOS_TEXT).pack(side="left")
+        row_app.pack(fill="x", padx=14, pady=(10, 4))
+        ctk.CTkLabel(row_app, text="Ứng dụng", font=self._font(13), text_color=IOS_TEXT).pack(anchor="w", pady=(0, 6))
         self.target_app_var = ctk.StringVar(value="Codex")
-        self.target_menu = ctk.CTkOptionMenu(
+        self.target_menu = ctk.CTkSegmentedButton(
             row_app,
             values=["Codex", "Antigravity", "Tùy chỉnh"],
             variable=self.target_app_var,
-            width=140,
-            height=30,
+            selected_color=IOS_BLUE,
+            selected_hover_color=IOS_BLUE_HOVER,
+            unselected_color=IOS_INSET,
+            unselected_hover_color=IOS_ELEVATED,
+            fg_color=IOS_INSET,
+            text_color=IOS_TEXT,
             corner_radius=10,
-            fg_color=IOS_ELEVATED,
-            button_color=IOS_BLUE,
-            button_hover_color=IOS_BLUE_HOVER,
-            font=self._font(12, "bold"),
+            height=30,
+            font=self._font(11, "bold"),
             command=self._on_target_app_changed,
         )
-        self.target_menu.pack(side="right")
+        self.target_menu.pack(fill="x", pady=(0, 4))
 
         ctk.CTkFrame(c_app, fg_color=IOS_SEP, height=1).pack(fill="x", padx=14)
         ctk.CTkLabel(c_app, text="Tiêu đề cửa sổ tùy chỉnh", font=self._font(11), text_color=IOS_SUB).pack(
@@ -1128,7 +1305,11 @@ class CodexWatcherApp(ctk.CTk):
     # ------------------------------------------------------------------ Config & Helpers
     def _load_config_into_widgets(self) -> None:
         c = self.config_data
-        self.target_app_var.set(str(c.get("target_app", "Codex")))
+        app_val = str(c.get("target_app", "Codex"))
+        if app_val not in ("Codex", "Antigravity", "Tùy chỉnh"):
+            app_val = "Codex"
+        self.target_app_var.set(app_val)
+        self.target_menu.set(app_val)
         self.custom_title_entry.delete(0, "end")
         self.custom_title_entry.insert(0, str(c.get("custom_window_title", "")))
         self.target_chat_entry.delete(0, "end")
@@ -1249,7 +1430,8 @@ class CodexWatcherApp(ctk.CTk):
         if not self.smoke_test:
             self._show_toast("Đã lưu ✓", IOS_GREEN)
 
-    def _on_target_app_changed(self, _value: str) -> None:
+    def _on_target_app_changed(self, value: str) -> None:
+        self.target_app_var.set(value)
         self._save_config_from_widgets()
 
     def _update_target_labels(self) -> None:
@@ -1260,7 +1442,7 @@ class CodexWatcherApp(ctk.CTk):
             self.target_badge.configure(text=f"Mục tiêu: {app} • Chat: {short_chat}")
         else:
             self.target_badge.configure(text=f"Mục tiêu: {app} • Chế độ OCR")
-        self.focus_btn.configure(text=f"►\nMở {app}")
+        self.focus_btn.configure(text=f"Mở {app}")
         if self.config_data.get("prevent_sleep", True):
             disp = (
                 " • Tắt màn khi chờ"
@@ -1268,8 +1450,10 @@ class CodexWatcherApp(ctk.CTk):
                 else " • Luôn sáng màn"
             )
             self.awake_indicator.configure(text=f"Chống Sleep: BẬT{disp}", text_color=IOS_GREEN)
+            self.awake_pill_wrap.configure(fg_color="#112217")
         else:
             self.awake_indicator.configure(text="Chống Sleep: TẮT", text_color=IOS_SUB)
+            self.awake_pill_wrap.configure(fg_color="#1A1A1D")
 
     def _update_counter_label(self, session_ok: int) -> None:
         max_r = int(self.config_data.get("max_retries", 10))
@@ -1287,10 +1471,10 @@ class CodexWatcherApp(ctk.CTk):
         except Exception:
             pass
         if self._always_on_top:
-            self.pin_btn.configure(fg_color=IOS_BLUE, text_color=IOS_TEXT)
+            self.pin_btn.configure(fg_color=IOS_BLUE, border_color=IOS_BLUE, image=self._icons["pin_active"])
             self._show_toast("Đã ghim luôn ở trên", IOS_BLUE)
         else:
-            self.pin_btn.configure(fg_color=IOS_CARD, text_color=IOS_TEXT_SOFT)
+            self.pin_btn.configure(fg_color=IOS_CARD, border_color=IOS_BORDER_SUBTLE, image=self._icons["pin_idle"])
             self._show_toast("Đã bỏ ghim", IOS_SUB)
 
     # ------------------------------------------------------------------ Actions
@@ -1301,14 +1485,16 @@ class CodexWatcherApp(ctk.CTk):
     def _apply_toggle_btn_style(self, paused: bool) -> None:
         if paused:
             self.toggle_btn.configure(
-                text="▶   Bật tự động canh",
+                text="  Bật tự động canh",
+                image=self._icons["play_dark"],
                 fg_color=IOS_GREEN,
                 hover_color=IOS_GREEN_HOVER,
                 text_color="#000000",
             )
         else:
             self.toggle_btn.configure(
-                text="⏸   Tạm dừng canh",
+                text="  Tạm dừng canh",
+                image=self._icons["pause_dark"],
                 fg_color=IOS_AMBER,
                 hover_color=IOS_AMBER_HOVER,
                 text_color="#000000",
