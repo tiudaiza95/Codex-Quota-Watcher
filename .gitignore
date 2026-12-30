@@ -8,5 +8,6 @@ __pycache__/
 *.lnk
 *.tmp
 logs/
+debug_failures/
 config.json
 history.json

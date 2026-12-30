@@ -160,6 +160,7 @@ STATUS_META: dict[str, tuple[str, str]] = {
     "STARTING": (IOS_BLUE, "Khởi động"),
     "WATCHING": (IOS_GREEN, "Đang canh"),
     "COUNTDOWN": (IOS_BLUE, "Đếm ngược"),
+    "SLEEPING": (IOS_CYAN, "Ngủ S3"),
     "BUFFER": (IOS_AMBER, "Đệm an toàn"),
     "UNLOCKING": (IOS_AMBER, "Chờ mở khóa"),
     "PAUSED": (IOS_SUB, "Tạm dừng"),
@@ -232,6 +233,7 @@ class CodexWatcherApp(ctk.CTk):
         self._poll_after_id: str | None = None
         self._tick_after_id: str | None = None
         self._last_diag: dict[str, Any] = {}
+        self._preflight_win: ctk.CTkToplevel | None = None
 
         ctk.set_appearance_mode("dark")
         ctk.set_default_color_theme("blue")
@@ -747,7 +749,7 @@ class CodexWatcherApp(ctk.CTk):
             image=self._icons["chevron_right_blue"],
             compound="right",
             height=24,
-            width=118,
+            width=114,
             corner_radius=12,
             fg_color="#1A2636",
             hover_color="#223347",
@@ -755,6 +757,19 @@ class CodexWatcherApp(ctk.CTk):
             font=self._font(10, "bold"),
             command=self._jump_to_diagnostics,
         ).pack(side="right")
+
+        ctk.CTkButton(
+            rec_hdr,
+            text="Kiểm tra 7/7",
+            height=24,
+            width=82,
+            corner_radius=12,
+            fg_color="#122B20",
+            hover_color="#1A3E2E",
+            text_color=IOS_GREEN,
+            font=self._font(10, "bold"),
+            command=self._open_preflight_dialog,
+        ).pack(side="right", padx=(0, 6))
 
         self.recent_title_lbl = ctk.CTkLabel(
             recent,
@@ -826,12 +841,51 @@ class CodexWatcherApp(ctk.CTk):
         self.target_chat_entry.pack(fill="x", padx=14, pady=(0, 6))
         self.target_chat_entry.bind("<FocusOut>", lambda _e: self._save_config_from_widgets())
         self.target_chat_entry.bind("<Return>", lambda _e: self._save_config_from_widgets())
+
+        # Quick-pick recent threads from ~/.codex/state_5.sqlite
+        quick_hdr = ctk.CTkFrame(chat_card, fg_color="transparent")
+        quick_hdr.pack(fill="x", padx=14, pady=(2, 4))
+        ctk.CTkLabel(
+            quick_hdr,
+            text="Chọn nhanh từ Codex",
+            font=self._font(10, "bold"),
+            text_color=IOS_SUB,
+        ).pack(side="left")
+        ctk.CTkButton(
+            quick_hdr,
+            text="Làm mới",
+            width=62,
+            height=22,
+            corner_radius=11,
+            fg_color=IOS_ELEVATED,
+            hover_color=IOS_HOVER,
+            text_color=IOS_CYAN,
+            font=self._font(10, "bold"),
+            command=self._refresh_recent_threads_ui,
+        ).pack(side="right")
+        ctk.CTkButton(
+            quick_hdr,
+            text="Xóa (chat mở)",
+            width=82,
+            height=22,
+            corner_radius=11,
+            fg_color=IOS_INSET,
+            hover_color=IOS_ELEVATED,
+            text_color=IOS_SUB,
+            font=self._font(10),
+            command=lambda: self._pick_target_chat(""),
+        ).pack(side="right", padx=(0, 6))
+
+        self.recent_threads_frame = ctk.CTkFrame(chat_card, fg_color="transparent")
+        self.recent_threads_frame.pack(fill="x", padx=14, pady=(0, 4))
+        self._refresh_recent_threads_ui()
+
         ctk.CTkLabel(
             chat_card,
             text="Tool sẽ kiểm tra tiêu đề & thanh bên trái trước khi dán prompt.",
             font=self._font(11),
             text_color=IOS_MUTED,
-        ).pack(anchor="w", padx=14, pady=(0, 12))
+        ).pack(anchor="w", padx=14, pady=(0, 10))
 
         # Prompt Editor Card
         prompt_card = ctk.CTkFrame(page, fg_color=IOS_CARD, corner_radius=18, border_width=1, border_color=IOS_SEP)
@@ -1220,19 +1274,51 @@ class CodexWatcherApp(ctk.CTk):
 
         self.sleep_var = ctk.BooleanVar(value=True)
         self.allow_display_off_var = ctk.BooleanVar(value=True)
+        self.force_display_off_var = ctk.BooleanVar(value=True)
+        self.eco_power_var = ctk.BooleanVar(value=True)
+        self.s3_sleep_var = ctk.BooleanVar(value=False)
         self.auto_open_var = ctk.BooleanVar(value=True)
         self.tray_var = ctk.BooleanVar(value=True)
         self.notify_var = ctk.BooleanVar(value=True)
         self.auto_min_var = ctk.BooleanVar(value=True)
+        self.auto_recover_var = ctk.BooleanVar(value=True)
+        self.check_net_var = ctk.BooleanVar(value=True)
+        self.save_diag_var = ctk.BooleanVar(value=True)
 
         self._add_ios_switch_row(c_pwr, "Giữ máy thức (chống Sleep)", self.sleep_var, add_sep=True)
-        self._add_ios_switch_row(c_pwr, "Cho phép tắt màn hình khi chờ", self.allow_display_off_var, add_sep=False)
+        self._add_ios_switch_row(c_pwr, "Cho phép tắt màn hình khi chờ", self.allow_display_off_var, add_sep=True)
+        self._add_ios_switch_row(c_pwr, "Ép tắt màn hình ngay khi đếm ngược", self.force_display_off_var, add_sep=True)
+        self._add_ios_switch_row(c_pwr, "Hạ sang Power saver khi đếm ngược", self.eco_power_var, add_sep=True)
+        self._add_ios_switch_row(c_pwr, "Ngủ thật S3 & tự tỉnh trước 2 phút", self.s3_sleep_var, add_sep=True)
+
+        ctk.CTkLabel(
+            c_pwr,
+            text="Nếu quá giờ chờ (TIMEOUT):",
+            font=self._font(12),
+            text_color=IOS_TEXT_SOFT,
+        ).pack(anchor="w", padx=14, pady=(8, 4))
+        self.timeout_action_seg = ctk.CTkSegmentedButton(
+            c_pwr,
+            values=["Không", "Ngủ S3", "Tắt máy"],
+            selected_color=IOS_RED,
+            selected_hover_color=IOS_RED_HOVER,
+            unselected_color=IOS_INSET,
+            unselected_hover_color=IOS_ELEVATED,
+            fg_color=IOS_INSET,
+            text_color=IOS_TEXT,
+            corner_radius=10,
+            height=30,
+            font=self._font(11, "bold"),
+            command=lambda _v: self._save_config_from_widgets(),
+        )
+        self.timeout_action_seg.pack(fill="x", padx=14, pady=(0, 8))
+        self.timeout_action_seg.set("Không")
 
         warn_box = ctk.CTkFrame(c_pwr, fg_color="#2B2210", corner_radius=12)
         warn_box.pack(fill="x", padx=12, pady=(2, 12))
         ctk.CTkLabel(
             warn_box,
-            text="⚠  Hãy tắt tự động khóa màn hình (Lock Screen) trong Windows nếu dùng chế độ tắt màn hình khi chờ.",
+            text="⚠  Hãy tắt khóa màn hình (Lock Screen) & đặt 'Require sign-in on wakeup = Never' khi bật Tắt màn hình / Ngủ S3.",
             font=self._font(11),
             text_color=IOS_AMBER,
             wraplength=330,
@@ -1245,7 +1331,10 @@ class CodexWatcherApp(ctk.CTk):
         self._add_ios_switch_row(c_util, "Tự mở Codex khi khởi chạy", self.auto_open_var, add_sep=True)
         self._add_ios_switch_row(c_util, "Thu nhỏ xuống khay hệ thống", self.tray_var, add_sep=True)
         self._add_ios_switch_row(c_util, "Thông báo Windows + Âm báo", self.notify_var, add_sep=True)
-        self._add_ios_switch_row(c_util, "Tự thu nhỏ khi chụp mss", self.auto_min_var, add_sep=False)
+        self._add_ios_switch_row(c_util, "Tự thu nhỏ khi chụp mss", self.auto_min_var, add_sep=True)
+        self._add_ios_switch_row(c_util, "Tự làm mới Codex khi gửi treo (Ctrl+R)", self.auto_recover_var, add_sep=True)
+        self._add_ios_switch_row(c_util, "Kiểm tra mạng trước khi gửi lệnh", self.check_net_var, add_sep=True)
+        self._add_ios_switch_row(c_util, "Lưu hộp đen chẩn đoán khi gặp lỗi", self.save_diag_var, add_sep=False)
 
         ctk.CTkButton(
             scroll,
@@ -1349,13 +1438,154 @@ class CodexWatcherApp(ctk.CTk):
         if allow_off is None:
             allow_off = not bool(c.get("keep_display_on", False))
         self.allow_display_off_var.set(bool(allow_off))
+        self.force_display_off_var.set(bool(c.get("force_display_off_in_countdown", True)))
+        self.eco_power_var.set(bool(c.get("eco_power_plan_in_countdown", True)))
+        self.s3_sleep_var.set(bool(c.get("s3_sleep_wake_in_countdown", False)))
+        t_act = str(c.get("timeout_power_action", "none")).strip().lower()
+        t_rev = {"none": "Không", "sleep": "Ngủ S3", "shutdown": "Tắt máy"}
+        self.timeout_action_seg.set(t_rev.get(t_act, "Không"))
         self.auto_open_var.set(bool(c.get("auto_open_codex_on_startup", True)))
         self.codex_exe_entry.delete(0, "end")
         self.codex_exe_entry.insert(0, str(c.get("codex_exe_path", "")))
         self.notify_var.set(bool(c.get("enable_notifications", True)))
         self.auto_min_var.set(bool(c.get("auto_minimize_before_ocr", True)))
+        self.auto_recover_var.set(bool(c.get("auto_recover_frozen_codex", True)))
+        self.check_net_var.set(bool(c.get("check_internet_before_send", True)))
+        self.save_diag_var.set(bool(c.get("save_failure_diagnostics", True)))
         self._update_target_labels()
         self._update_counter_label(self.engine.success_count)
+
+    def _pick_target_chat(self, name: str) -> None:
+        self.target_chat_entry.delete(0, "end")
+        if name:
+            self.target_chat_entry.insert(0, name)
+        self._save_config_from_widgets()
+        if not self.smoke_test:
+            self._show_toast("Đã ghim đoạn chat ✓" if name else "Đã chuyển về chat đang mở", IOS_BLUE)
+
+    def _refresh_recent_threads_ui(self) -> None:
+        for child in self.recent_threads_frame.winfo_children():
+            child.destroy()
+        threads = cw.list_recent_codex_threads(self.config_data, limit=4)
+        if not threads:
+            ctk.CTkLabel(
+                self.recent_threads_frame,
+                text="Chưa đọc được danh sách đoạn chat từ ~/.codex",
+                font=self._font(10),
+                text_color=IOS_MUTED,
+            ).pack(anchor="w", pady=2)
+            return
+        for th in threads:
+            lbl = th["label"]
+            short = lbl if len(lbl) <= 34 else (lbl[:31] + "...")
+            ctk.CTkButton(
+                self.recent_threads_frame,
+                text=f"{short}  ({th['updated_str']})",
+                height=26,
+                corner_radius=10,
+                fg_color=IOS_INSET,
+                hover_color=IOS_ELEVATED,
+                text_color=IOS_TEXT_SOFT,
+                font=self._font(10),
+                anchor="w",
+                command=lambda n=lbl: self._pick_target_chat(n),
+            ).pack(fill="x", pady=2)
+
+    def _open_preflight_dialog(self) -> None:
+        if self._preflight_win is not None and self._preflight_win.winfo_exists():
+            self._preflight_win.lift()
+            return
+        win = ctk.CTkToplevel(self)
+        self._preflight_win = win
+        win.title("Kiểm tra trước khi treo máy")
+        win.configure(fg_color=IOS_BG)
+        win.geometry("420x520")
+        win.transient(self)
+
+        hdr = ctk.CTkFrame(win, fg_color="transparent")
+        hdr.pack(fill="x", padx=16, pady=(14, 6))
+        ctk.CTkLabel(hdr, text="Kiểm tra trước khi treo máy", font=self._font(18, "bold"), text_color=IOS_TEXT).pack(anchor="w")
+        score_lbl = ctk.CTkLabel(hdr, text="Đang kiểm tra 7 tiêu chí...", font=self._font(12, "bold"), text_color=IOS_BLUE)
+        score_lbl.pack(anchor="w", pady=(2, 0))
+
+        body = ctk.CTkScrollableFrame(win, fg_color=IOS_BG, corner_radius=0)
+        body.pack(fill="both", expand=True, padx=12, pady=(4, 8))
+
+        def _populate(results: list[dict[str, str]]) -> None:
+            if not win.winfo_exists():
+                return
+            for ch in body.winfo_children():
+                ch.destroy()
+            ok_cnt = sum(1 for r in results if r.get("level") == "ok")
+            score_color = IOS_GREEN if ok_cnt == len(results) else (IOS_AMBER if ok_cnt >= 5 else IOS_RED)
+            score_lbl.configure(text=f"Sẵn sàng: {ok_cnt}/{len(results)} đạt chuẩn", text_color=score_color)
+            icon_map = {"ok": ("✓", IOS_GREEN, "#112217"), "warn": ("!", IOS_AMBER, "#2B2210"), "fail": ("✕", IOS_RED, "#3A1D1D")}
+            for item in results:
+                sym, col, bg = icon_map.get(item.get("level", "warn"), ("?", IOS_SUB, IOS_CARD))
+                card = ctk.CTkFrame(body, fg_color=IOS_CARD, corner_radius=12, border_width=1, border_color=IOS_SEP)
+                card.pack(fill="x", pady=4, padx=2)
+                row = ctk.CTkFrame(card, fg_color="transparent")
+                row.pack(fill="x", padx=10, pady=8)
+                ctk.CTkLabel(
+                    row,
+                    text=sym,
+                    width=24,
+                    height=24,
+                    corner_radius=12,
+                    fg_color=bg,
+                    text_color=col,
+                    font=self._font(12, "bold"),
+                ).pack(side="left", padx=(0, 10))
+                txt_col = ctk.CTkFrame(row, fg_color="transparent")
+                txt_col.pack(side="left", fill="x", expand=True)
+                ctk.CTkLabel(txt_col, text=item.get("name", ""), font=self._font(12, "bold"), text_color=IOS_TEXT, anchor="w").pack(fill="x")
+                ctk.CTkLabel(
+                    txt_col,
+                    text=item.get("detail", ""),
+                    font=self._font(11),
+                    text_color=IOS_SUB,
+                    anchor="w",
+                    wraplength=310,
+                    justify="left",
+                ).pack(fill="x")
+
+        def _run_async() -> None:
+            score_lbl.configure(text="Đang kiểm tra 7 tiêu chí...", text_color=IOS_BLUE)
+            def _bg() -> None:
+                res = cw.run_preflight_check(self.config_data)
+                try:
+                    if win.winfo_exists():
+                        win.after(0, lambda r=res: _populate(r))
+                except Exception:
+                    pass
+            threading.Thread(target=_bg, daemon=True).start()
+
+        btn_bar = ctk.CTkFrame(win, fg_color="transparent")
+        btn_bar.pack(fill="x", padx=16, pady=(0, 12))
+        btn_bar.grid_columnconfigure(0, weight=1)
+        btn_bar.grid_columnconfigure(1, weight=1)
+        ctk.CTkButton(
+            btn_bar,
+            text="Chạy lại",
+            height=34,
+            corner_radius=17,
+            fg_color=IOS_BLUE,
+            hover_color=IOS_BLUE_HOVER,
+            font=self._font(12, "bold"),
+            command=_run_async,
+        ).grid(row=0, column=0, padx=(0, 5), sticky="ew")
+        ctk.CTkButton(
+            btn_bar,
+            text="Đóng",
+            height=34,
+            corner_radius=17,
+            fg_color=IOS_ELEVATED,
+            hover_color=IOS_HOVER,
+            font=self._font(12, "bold"),
+            command=win.destroy,
+        ).grid(row=0, column=1, padx=(5, 0), sticky="ew")
+
+        _run_async()
 
     def _update_prompt_count(self) -> None:
         txt = self.prompt_entry.get("1.0", "end").strip()
@@ -1419,11 +1649,19 @@ class CodexWatcherApp(ctk.CTk):
         allow_off = bool(self.allow_display_off_var.get())
         c["allow_display_off_while_waiting"] = allow_off
         c["keep_display_on"] = not allow_off
+        c["force_display_off_in_countdown"] = bool(self.force_display_off_var.get())
+        c["eco_power_plan_in_countdown"] = bool(self.eco_power_var.get())
+        c["s3_sleep_wake_in_countdown"] = bool(self.s3_sleep_var.get())
+        t_map = {"Không": "none", "Ngủ S3": "sleep", "Tắt máy": "shutdown"}
+        c["timeout_power_action"] = t_map.get(self.timeout_action_seg.get(), "none")
         c["auto_open_codex_on_startup"] = bool(self.auto_open_var.get())
         c["codex_exe_path"] = self.codex_exe_entry.get().strip()
         c["enable_notifications"] = bool(self.notify_var.get())
         c["enable_sound"] = bool(self.notify_var.get())
         c["auto_minimize_before_ocr"] = bool(self.auto_min_var.get())
+        c["auto_recover_frozen_codex"] = bool(self.auto_recover_var.get())
+        c["check_internet_before_send"] = bool(self.check_net_var.get())
+        c["save_failure_diagnostics"] = bool(self.save_diag_var.get())
 
         with self.config_path.open("w", encoding="utf-8") as f:
             json.dump(c, f, ensure_ascii=False, indent=2)
@@ -1450,12 +1688,21 @@ class CodexWatcherApp(ctk.CTk):
             self.target_badge.configure(text=f"Mục tiêu: {app} • Chế độ OCR")
         self.focus_btn.configure(text=f"Mở {app}")
         if self.config_data.get("prevent_sleep", True):
-            disp = (
-                " • Tắt màn khi chờ"
-                if self.config_data.get("allow_display_off_while_waiting", True)
-                else " • Luôn sáng màn"
-            )
-            self.awake_indicator.configure(text=f"Chống Sleep: BẬT{disp}", text_color=IOS_GREEN)
+            parts = ["Chống Sleep: BẬT"]
+            if self.config_data.get("allow_display_off_while_waiting", True):
+                parts.append("Tắt màn khi chờ")
+            else:
+                parts.append("Luôn sáng màn")
+            if self.config_data.get("eco_power_plan_in_countdown", True):
+                parts.append("Eco")
+            if self.config_data.get("s3_sleep_wake_in_countdown", False):
+                parts.append("S3")
+            t_act = str(self.config_data.get("timeout_power_action") or "none").lower()
+            if t_act == "sleep":
+                parts.append("TIMEOUT: Ngủ")
+            elif t_act == "shutdown":
+                parts.append("TIMEOUT: Tắt")
+            self.awake_indicator.configure(text=" • ".join(parts), text_color=IOS_GREEN)
             self.awake_pill_wrap.configure(fg_color="#112217")
         else:
             self.awake_indicator.configure(text="Chống Sleep: TẮT", text_color=IOS_SUB)
@@ -1698,6 +1945,10 @@ class CodexWatcherApp(ctk.CTk):
             frac = 1.0 if self._countdown_total_seconds <= 0 else min(1.0, max(0.0, rem / self._countdown_total_seconds))
             self.countdown_progress.configure(progress_color=accent)
             self.countdown_progress.set(frac)
+        elif self._status_code == "SLEEPING":
+            self.countdown_label.configure(text="NGỦ S3", text_color=IOS_CYAN)
+            self.countdown_progress.configure(progress_color=IOS_CYAN)
+            self.countdown_progress.set(0.35)
         elif self._status_code == "UNLOCKING":
             self.countdown_label.configure(text="CHỜ MỞ", text_color=IOS_AMBER)
             self.countdown_progress.configure(progress_color=IOS_AMBER)

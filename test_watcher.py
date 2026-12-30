@@ -1136,6 +1136,280 @@ class RapidOCREndToEndTests(unittest.TestCase):
         self.assertTrue(cw.has_future_ocr_reset("Đặt lại sau 2 giờ 15 phút", cw.DEFAULT_CONFIG, now=now))
         self.assertFalse(cw.has_future_ocr_reset("Làm việc với Codex", cw.DEFAULT_CONFIG, now=now))
 
+    def test_attachment_pill_detected_even_with_placeholder(self) -> None:
+        _, _, placeholders, _ = cw.resolve_target_config(cw.DEFAULT_CONFIG)
+        long_prompt = "Nội dung rất dài " * 80
+        self.assertTrue(cw.is_prompt_still_in_input("Văn bản đã dán.txt\nLàm việc với Codex", long_prompt, placeholders))
+        self.assertTrue(cw.is_prompt_still_in_input("pasted text\nWork with Codex", long_prompt, placeholders))
+        self.assertTrue(cw.is_prompt_still_in_input("van_ban_da_dan.txt\nLàm việc với ChatGPT", long_prompt, placeholders))
+        self.assertFalse(cw.is_prompt_still_in_input("Làm việc với Codex", long_prompt, placeholders))
+
+    def test_paste_and_submit_foreground_lock_guard(self) -> None:
+        # Wrong foreground window (even after activate_window retry) -> MUST NOT paste or press Enter
+        with mock.patch.object(cw.user32, "GetForegroundWindow", return_value=9999), \
+             mock.patch("codex_quota_watcher.activate_window", return_value=True) as mk_act, \
+             mock.patch("codex_quota_watcher.pyautogui.hotkey") as mk_hot, \
+             mock.patch("codex_quota_watcher.pyautogui.press") as mk_press:
+            ok_wrong = cw.paste_and_submit("hello", expected_hwnd=1234)
+        self.assertFalse(ok_wrong)
+        mk_act.assert_called_once_with(1234)
+        mk_hot.assert_not_called()
+        mk_press.assert_not_called()
+
+        # Matching foreground window -> pastes and submits cleanly
+        with mock.patch.object(cw.user32, "GetForegroundWindow", return_value=1234), \
+             mock.patch("codex_quota_watcher.pyperclip.paste", return_value="old"), \
+             mock.patch("codex_quota_watcher.pyperclip.copy") as mk_copy, \
+             mock.patch("codex_quota_watcher.pyautogui.hotkey") as mk_hot, \
+             mock.patch("codex_quota_watcher.pyautogui.press") as mk_press, \
+             mock.patch("codex_quota_watcher.time.sleep"):
+            ok_right = cw.paste_and_submit("xin chào", expected_hwnd=1234)
+        self.assertTrue(ok_right)
+        self.assertEqual(mk_hot.call_count, 2)
+        mk_press.assert_called_once_with("enter")
+        self.assertEqual(mk_copy.call_args_list[-1].args[0], "old")
+
+    def test_power_plan_controller_enter_and_restore(self) -> None:
+        ult_guid = "e4cb1d70-f0ee-473a-ad89-a238e12f6776"
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, **_kwargs):
+            calls.append(cmd)
+            res = mock.MagicMock()
+            res.returncode = 0
+            res.stderr = ""
+            if "/list" in cmd:
+                res.stdout = f"Power Scheme GUID: {cw.POWER_SAVER_GUID}  (Power saver)\nPower Scheme GUID: {ult_guid}  (Ultimate Performance) *"
+            elif "/getactivescheme" in cmd:
+                res.stdout = f"Power Scheme GUID: {ult_guid}  (Ultimate Performance)"
+            else:
+                res.stdout = ""
+            return res
+
+        ctrl = cw.PowerPlanController()
+        with mock.patch("codex_quota_watcher.subprocess.run", side_effect=fake_run):
+            ok_eco, _ = ctrl.enter_eco_mode()
+            self.assertTrue(ok_eco)
+            self.assertEqual(ctrl.saved_guid, ult_guid)
+            ok_res, _ = ctrl.restore_original_plan()
+            self.assertTrue(ok_res)
+            self.assertIsNone(ctrl.saved_guid)
+
+        set_calls = [c for c in calls if "/setactive" in c]
+        self.assertEqual(set_calls, [
+            ["powercfg", "/setactive", cw.POWER_SAVER_GUID],
+            ["powercfg", "/setactive", ult_guid],
+        ])
+
+    def test_s3_wake_capability_parser_and_timer_mock(self) -> None:
+        a_ok = "The following sleep states are available on this system:\n    Standby (S3)\nThe following sleep states are not available on this system:\n    Hibernate"
+        w_ok = "    Current AC Power Setting Index: 0x00000001\n    Current DC Power Setting Index: 0x00000000"
+        s3, rtc, msg = cw.parse_s3_wake_capability(a_ok, w_ok)
+        self.assertTrue(s3)
+        self.assertTrue(rtc)
+        self.assertIn("sẵn sàng", msg)
+
+        a_no = "The following sleep states are available on this system:\n    Standby (S0 Low Power Idle)\nThe following sleep states are not available on this system:\n    Standby (S3)"
+        s3_n, rtc_n, _ = cw.parse_s3_wake_capability(a_no, "Current AC Power Setting Index: 0x00000000")
+        self.assertFalse(s3_n)
+        self.assertFalse(rtc_n)
+
+        fake_powr = mock.MagicMock()
+        fake_powr.SetSuspendState.return_value = 1
+        with mock.patch.object(cw.kernel32, "CreateWaitableTimerW", return_value=42), \
+             mock.patch.object(cw.kernel32, "SetWaitableTimer", return_value=1) as mk_set, \
+             mock.patch.object(cw.kernel32, "CancelWaitableTimer") as mk_cancel, \
+             mock.patch.object(cw.kernel32, "CloseHandle") as mk_close, \
+             mock.patch.object(cw.ctypes.windll, "powrprof", fake_powr, create=True):
+            ok_s3, _ = cw.sleep_pc_with_wake_timer(300, logging.getLogger("test_s3"))
+
+        self.assertTrue(ok_s3)
+        # fResume must be True (arg index 5)
+        self.assertTrue(mk_set.call_args.args[5])
+        # DisableWakeEvent must be False (arg index 2)
+        self.assertFalse(bool(fake_powr.SetSuspendState.call_args.args[2].value))
+        mk_cancel.assert_called_once_with(42)
+        mk_close.assert_called_once_with(42)
+
+    def test_timeout_power_action_shutdown_and_sleep_user_active_cancel(self) -> None:
+        ev = cw.threading.Event()
+        logger = logging.getLogger("test_timeout_pwr")
+
+        fake_proc = mock.MagicMock(returncode=0, stdout="", stderr="")
+        with mock.patch("codex_quota_watcher.subprocess.run", return_value=fake_proc) as mk_run:
+            ok_sd, _ = cw.execute_timeout_power_action("shutdown", ev, logger)
+        self.assertTrue(ok_sd)
+        cmd = mk_run.call_args.args[0]
+        self.assertEqual(cmd[:4], ["shutdown", "/s", "/t", "60"])
+
+        fake_powr = mock.MagicMock()
+        with mock.patch("codex_quota_watcher.time.monotonic", side_effect=[0.0, 31.0]), \
+             mock.patch("codex_quota_watcher.get_user_idle_seconds", return_value=3.0), \
+             mock.patch.object(cw.ctypes.windll, "powrprof", fake_powr, create=True):
+            ok_sl, msg_sl = cw.execute_timeout_power_action("sleep", ev, logger)
+        self.assertFalse(ok_sl)
+        self.assertIn("hủy", msg_sl.lower())
+        fake_powr.SetSuspendState.assert_not_called()
+
+    def test_failure_diagnostic_bundle_and_pruning(self) -> None:
+        import os
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            snap = cw.ZoneSnapshot(
+                banner_text="Lỗi mẫu", banner_boxes=[], input_text="Làm việc với Codex", input_boxes=[],
+                chat_text="Chat mẫu", chat_boxes=[], chat_thumb=np.zeros((96, 160), dtype=np.uint8),
+                capture_source="mss", window_rect=(0, 0, 800, 600),
+            )
+            img = np.zeros((100, 120, 3), dtype=np.uint8)
+            for i in range(12):
+                p = cw.save_failure_diagnostic_bundle(
+                    base, "stepC_fail", i + 1, "test reason", snap, img, "5h 80%", max_keep=5
+                )
+                self.assertIsNotNone(p)
+                os.utime(p, (1000 + i * 10, 1000 + i * 10))
+                png = p.with_suffix(".png")
+                self.assertTrue(png.exists())
+                os.utime(png, (1000 + i * 10, 1000 + i * 10))
+
+            out_dir = base / "debug_failures"
+            txts = list(out_dir.glob("*.txt"))
+            pngs = list(out_dir.glob("*.png"))
+            self.assertEqual(len(txts), 5)
+            self.assertEqual(len(pngs), 5)
+
+    def test_list_recent_codex_threads_and_preflight_check(self) -> None:
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            codex_dir = Path(tmp) / ".codex"
+            codex_dir.mkdir(parents=True)
+            db = codex_dir / "state_5.sqlite"
+            con = sqlite3.connect(str(db))
+            con.execute(
+                "CREATE TABLE threads (id TEXT, name TEXT, title TEXT, first_user_message TEXT, "
+                "source TEXT, archived INTEGER, updated_at INTEGER, cwd TEXT, rollout_path TEXT)"
+            )
+            con.execute(
+                "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ("t1", "Dự án TVU Quiz", "", "", "vscode", 0, 1798600000, r"C:\work\tvu", ""),
+            )
+            con.execute(
+                "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ("t2", "", '# Files pasted by the user:\n## "Tiếp tục sửa giao diện chính": x.txt', "", "vscode", 0, 1798590000, r"C:\work\app", ""),
+            )
+            con.execute(
+                "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ("t_sub", "Subagent hidden", "", "", '{"subagent":{}}', 0, 1798610000, r"C:\work\app", ""),
+            )
+            con.execute(
+                "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ("t_arch", "Archived hidden", "", "", "vscode", 1, 1798620000, r"C:\work\app", ""),
+            )
+            con.commit()
+            con.close()
+
+            cfg = dict(cw.DEFAULT_CONFIG, codex_state_dir=str(codex_dir))
+            threads = cw.list_recent_codex_threads(cfg, limit=5)
+            self.assertEqual([t["id"] for t in threads], ["t1", "t2"])
+            self.assertEqual(threads[0]["label"], "Dự án TVU Quiz")
+            self.assertEqual(threads[1]["label"], "Tiếp tục sửa giao diện chính")
+
+            with mock.patch("codex_quota_watcher.check_internet_connection", return_value=True):
+                checks = cw.run_preflight_check(cfg)
+            self.assertEqual(len(checks), 7)
+            for item in checks:
+                self.assertIn(item["level"], ("ok", "warn", "fail"))
+                self.assertTrue(item["name"])
+                self.assertTrue(item["detail"])
+
+    def test_gui_new_power_and_reliability_controls_save(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.json"
+            cfg = dict(cw.DEFAULT_CONFIG)
+            cfg["history_file"] = str(Path(tmp) / "history.json")
+            cfg["log_file"] = ""
+            cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            app = cgui.CodexWatcherApp(
+                config_path=cfg_path,
+                start_engine=False,
+                start_tray=False,
+                smoke_test=True,
+            )
+            try:
+                self.assertTrue(app.force_display_off_var.get())
+                self.assertTrue(app.eco_power_var.get())
+                self.assertFalse(app.s3_sleep_var.get())
+                self.assertEqual(app.timeout_action_seg.get(), "Không")
+                self.assertTrue(app.auto_recover_var.get())
+                self.assertTrue(app.check_net_var.get())
+                self.assertTrue(app.save_diag_var.get())
+
+                app.force_display_off_var.set(False)
+                app.s3_sleep_var.set(True)
+                app.timeout_action_seg.set("Tắt máy")
+                app.auto_recover_var.set(False)
+                app.check_net_var.set(False)
+                app.save_diag_var.set(False)
+                app._save_config_from_widgets()
+
+                saved = json.loads(cfg_path.read_text(encoding="utf-8"))
+                self.assertFalse(saved["force_display_off_in_countdown"])
+                self.assertTrue(saved["s3_sleep_wake_in_countdown"])
+                self.assertEqual(saved["timeout_power_action"], "shutdown")
+                self.assertFalse(saved["auto_recover_frozen_codex"])
+                self.assertFalse(saved["check_internet_before_send"])
+                self.assertFalse(saved["save_failure_diagnostics"])
+                ind = app.awake_indicator.cget("text")
+                self.assertIn("Tắt màn khi chờ", ind)
+                self.assertIn("S3", ind)
+                self.assertIn("TIMEOUT: Tắt", ind)
+            finally:
+                app.quit_app()
+
+    def test_find_codex_processes_ignores_cli_daemons_and_sandbox_service(self) -> None:
+        def make_fake(pid: int, name: str, exe: str, cmdline: list[str]):
+            p = mock.MagicMock()
+            p.info = {"pid": pid, "name": name, "exe": exe, "cmdline": cmdline}
+            return p
+
+        fake_list = [
+            make_fake(
+                5948,
+                "codex-windows-sandbox-service.exe",
+                r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1218\codex-windows-sandbox-service.exe",
+                [],
+            ),
+            make_fake(
+                12828,
+                "ChatGPT.exe",
+                r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1218\app\ChatGPT.exe",
+                [r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1218\app\ChatGPT.exe"],
+            ),
+            make_fake(
+                12999,
+                "ChatGPT.exe",
+                r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1218\app\ChatGPT.exe",
+                [r"ChatGPT.exe", "--type=renderer"],
+            ),
+            make_fake(
+                13876,
+                "codex.exe",
+                r"C:\Users\Admin\AppData\Local\OpenAI\Codex\bin\abc\codex.exe",
+                [r"codex.exe", "app-server", "--analytics-default-enabled"],
+            ),
+            make_fake(
+                16388,
+                "codex.exe",
+                r"C:\Users\Admin\AppData\Local\OpenAI\Codex\bin\abc\codex.exe",
+                [r"codex.exe", "exec-server", "--concurrent-requests", "32"],
+            ),
+        ]
+        with mock.patch("codex_quota_watcher.psutil.process_iter", return_value=fake_list):
+            found = cw.find_codex_processes(["ChatGPT.exe", "Codex.exe"])
+        self.assertEqual([p["pid"] for p in found], [12828])
+
 
 if __name__ == "__main__":
     unittest.main()

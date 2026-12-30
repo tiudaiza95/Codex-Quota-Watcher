@@ -16,9 +16,14 @@ Công cụ Windows giúp tự động theo dõi hạn mức sử dụng (5 giờ
   - Hỗ trợ chỉ định **Tên đoạn chat mục tiêu** (để trống = dùng đoạn chat đang mở).
   - Nhận diện trạng thái **"Đang mở trong ứng dụng khác"** và tùy chọn tự bấm **Thử lại** để tiếp tục.
   - Hỗ trợ prompt dài 4.000+ ký tự (dán qua clipboard `Ctrl+V` để không lỗi dấu tiếng Việt), tự xác nhận ô nhập liệu đã trống và vùng chat đã chuyển sang xử lý.
-- **Smart Display Wake & Chống Sleep Windows:**
-  - Giữ máy thức bằng `SetThreadExecutionState` và tùy chọn cho phép tắt màn hình khi chờ.
-  - Dùng `GetLastInputInfo` để chỉ đánh thức màn hình khi máy thực sự rỗi (`>= 45s`) hoặc mốc 30s trước giờ hồi.
+- **Smart Display Wake & Siêu tiết kiệm điện (Giai đoạn 1):**
+  - Giữ máy thức bằng `SetThreadExecutionState`, chủ động **ép tắt màn hình** (`SC_MONITORPOWER=2`) và tự hạ sang **Power saver** trong lúc đếm ngược (tự trả lại gói điện gốc khi chuẩn bị gửi lệnh).
+  - Tùy chọn **Ngủ thật S3 & tự tỉnh trước 2 phút** (`SetWaitableTimer` phần cứng) và lưới an toàn **TIMEOUT tự Sleep / Tắt máy** để không đốt điện oan khi treo máy qua đêm.
+- **Chống trượt gửi prompt & Hộp đen chẩn đoán:**
+  - Nhận diện thẻ đính kèm **`Văn bản đã dán.txt`** khi dán prompt dài, tăng thời gian chờ trước khi `Enter`.
+  - Khóa **Foreground Window** ngay trước `Ctrl+V` để tuyệt đối không dán nhầm sang cửa sổ khác.
+  - Kiểm tra kết nối Internet trước khi gửi, tự gửi `Ctrl+R` (lần lỗi #3) / khởi động lại sạch Codex (lần #5) nếu giao diện bị treo.
+  - Tự lưu ảnh + văn bản OCR vào `debug_failures/` (tự dọn giữ 10 bản mới nhất), **Chọn nhanh đoạn chat** từ SQLite và nút **Kiểm tra 7/7** trước khi đi ngủ.
 - **Giao diện iOS 18 Dark Mode + System Tray:**
   - Thiết kế gọn nhẹ tự co giãn vừa màn hình, 4 tab điều hướng: **Trang chủ**, **Prompt**, **Lịch sử** (gồm **Hôm nay / Nhật ký / Chẩn đoán OCR**), **Cài đặt**.
   - Chạy ngầm không hiện cửa sổ CMD bằng `pythonw.exe`.

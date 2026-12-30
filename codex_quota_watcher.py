@@ -13,6 +13,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -22,6 +23,7 @@ from typing import Any, Callable
 import unicodedata
 import urllib.error
 import urllib.request
+import winreg
 
 import mss
 import numpy as np
@@ -73,6 +75,16 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "prevent_sleep": True,
     "allow_display_off_while_waiting": True,
     "keep_display_on": False,
+    "force_display_off_in_countdown": True,
+    "eco_power_plan_in_countdown": True,
+    "s3_sleep_wake_in_countdown": False,
+    "s3_sleep_min_wait_minutes": 15,
+    "s3_wake_lead_seconds": 120,
+    "timeout_power_action": "none",
+    "auto_recover_frozen_codex": True,
+    "check_internet_before_send": True,
+    "save_failure_diagnostics": True,
+    "failure_diagnostics_max_keep": 10,
     "wake_display_before_reset_seconds": 30,
     "wake_display_settle_seconds": 2.0,
     "auto_open_codex_on_startup": True,
@@ -220,9 +232,23 @@ SW_SHOW = 5
 SW_RESTORE = 9
 HWND_TOPMOST = -1
 HWND_NOTOPMOST = -2
+HWND_BROADCAST = 0xFFFF
+WM_SYSCOMMAND = 0x0112
+SC_MONITORPOWER = 0xF170
+MONITOR_OFF = 2
+CREATE_NO_WINDOW = 0x08000000
+POWER_SAVER_GUID = "a1841308-3541-4fab-bc81-f71556f20b4a"
 SWP_NOSIZE = 0x0001
 SWP_NOMOVE = 0x0002
 UOI_NAME = 2
+
+ATTACHMENT_PILL_MARKERS = (
+    "van ban da dan",
+    "ban da dan",
+    "pasted text",
+    "pasted.txt",
+    "da dan.txt",
+)
 
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
@@ -1023,6 +1049,517 @@ class KeepAwake:
         self.display_held = False
         return res
 
+    def turn_off_monitor_now(self) -> bool:
+        """Release display hold and actively power off monitor via WM_SYSCOMMAND/SC_MONITORPOWER."""
+        try:
+            self.release_display_hold(keep_system=self.active)
+            user32.PostMessageW(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, MONITOR_OFF)
+            return True
+        except Exception:
+            return False
+
+
+class PowerPlanController:
+    """Temporarily switch Windows to Power saver during long waits and always restore original plan."""
+
+    _GUID_RE = re.compile(r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})")
+
+    def __init__(self) -> None:
+        self.saved_guid: str | None = None
+
+    @classmethod
+    def get_active_scheme_guid(cls) -> str | None:
+        try:
+            proc = subprocess.run(
+                ["powercfg", "/getactivescheme"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            if proc.returncode != 0:
+                return None
+            m = cls._GUID_RE.search(proc.stdout or "")
+            return m.group(1).lower() if m else None
+        except Exception:
+            return None
+
+    @staticmethod
+    def has_power_saver_scheme() -> bool:
+        try:
+            proc = subprocess.run(
+                ["powercfg", "/list"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            return POWER_SAVER_GUID in (proc.stdout or "").lower()
+        except Exception:
+            return False
+
+    def enter_eco_mode(self) -> tuple[bool, str]:
+        if not self.has_power_saver_scheme():
+            return False, "Máy chưa có gói Power saver (a1841308-...)."
+        current = self.get_active_scheme_guid()
+        if not current:
+            return False, "Không đọc được gói điện hiện tại."
+        if current == POWER_SAVER_GUID:
+            return True, "Đang ở sẵn gói Power saver."
+        if self.saved_guid is None:
+            self.saved_guid = current
+        try:
+            proc = subprocess.run(
+                ["powercfg", "/setactive", POWER_SAVER_GUID],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            if proc.returncode == 0:
+                return True, f"Đã chuyển sang Power saver (sẽ trả lại {self.saved_guid})."
+            err = (proc.stderr or proc.stdout or "").strip()
+            self.saved_guid = None
+            return False, f"powercfg /setactive lỗi ({proc.returncode}): {err}"
+        except Exception as e:
+            self.saved_guid = None
+            return False, f"Lỗi khi chuyển Power saver: {e}"
+
+    def restore_original_plan(self) -> tuple[bool, str]:
+        guid = self.saved_guid
+        if not guid:
+            return True, ""
+        try:
+            proc = subprocess.run(
+                ["powercfg", "/setactive", guid],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            self.saved_guid = None
+            if proc.returncode == 0:
+                return True, f"Đã khôi phục gói điện gốc ({guid})."
+            err = (proc.stderr or proc.stdout or "").strip()
+            return False, f"Không khôi phục được gói điện gốc ({guid}): {err}"
+        except Exception as e:
+            self.saved_guid = None
+            return False, f"Lỗi khi khôi phục gói điện gốc: {e}"
+
+
+def parse_s3_wake_capability(powercfg_a_out: str, rtcrwake_out: str) -> tuple[bool, bool, str]:
+    """Parse `powercfg /a` and `RTCWAKE` query outputs into (s3_supported, rtc_wake_enabled, summary)."""
+    available_block = (powercfg_a_out or "").split("not available")[0]
+    s3_ok = "standby (s3)" in available_block.lower()
+
+    rtc_ok = False
+    for line in (rtcrwake_out or "").splitlines():
+        low = line.lower()
+        if "current ac power setting index" in low:
+            m = re.search(r"0x([0-9a-f]+)", low)
+            if m:
+                val = int(m.group(1), 16)
+                rtc_ok = val in (1, 2)
+                break
+
+    if s3_ok and rtc_ok:
+        return True, True, "S3 + Wake Timer sẵn sàng"
+    if s3_ok and not rtc_ok:
+        return True, False, "Hỗ trợ S3 nhưng Wake Timer AC đang tắt"
+    return False, rtc_ok, "Máy không hỗ trợ Standby (S3)"
+
+
+def check_s3_wake_capability() -> tuple[bool, bool, str]:
+    """Inspect Windows S3 sleep support and AC RTC wake timer setting."""
+    try:
+        p_a = subprocess.run(
+            ["powercfg", "/a"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        p_w = subprocess.run(
+            ["powercfg", "/query", "SCHEME_CURRENT", "SUB_SLEEP", "RTCWAKE"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        return parse_s3_wake_capability(p_a.stdout or "", p_w.stdout or "")
+    except Exception as e:
+        return False, False, f"Không kiểm tra được S3/Wake Timer: {e}"
+
+
+def sleep_pc_with_wake_timer(wait_seconds: float, logger: logging.Logger) -> tuple[bool, str]:
+    """Set a hardware resume waitable timer and enter S3 Standby (DisableWakeEvent=False)."""
+    if wait_seconds < 30:
+        return False, "Thời gian chờ < 30s -> bỏ qua ngủ S3."
+    handle = kernel32.CreateWaitableTimerW(None, True, None)
+    if not handle:
+        return False, "CreateWaitableTimerW thất bại."
+    try:
+        due_time = ctypes.c_longlong(-int(wait_seconds * 10_000_000))
+        ok = kernel32.SetWaitableTimer(handle, ctypes.byref(due_time), 0, None, None, True)
+        if not ok:
+            return False, "SetWaitableTimer(fResume=True) thất bại."
+        wake_at = datetime.datetime.now() + datetime.timedelta(seconds=wait_seconds)
+        logger.info("Đưa máy vào ngủ thật S3; hẹn tự tỉnh lúc %s.", wake_at.strftime("%H:%M:%S"))
+        res = bool(
+            ctypes.windll.powrprof.SetSuspendState(
+                ctypes.c_bool(False), ctypes.c_bool(False), ctypes.c_bool(False)
+            )
+        )
+        if not res:
+            return False, "SetSuspendState trả về False."
+        return True, f"Đã tỉnh dậy sau giấc ngủ S3 (hẹn {wake_at.strftime('%H:%M:%S')})."
+    except Exception as e:
+        return False, f"Lỗi khi ngủ S3 kèm Wake Timer: {e}"
+    finally:
+        try:
+            kernel32.CancelWaitableTimer(handle)
+        except Exception:
+            pass
+        try:
+            kernel32.CloseHandle(handle)
+        except Exception:
+            pass
+
+
+def execute_timeout_power_action(
+    action: str,
+    stop_event: threading.Event,
+    logger: logging.Logger,
+) -> tuple[bool, str]:
+    """Optional fail-safe power action when unlock wait hits TIMEOUT."""
+    act = str(action or "none").strip().lower()
+    if act not in ("sleep", "shutdown"):
+        return False, ""
+    if act == "shutdown":
+        msg = (
+            "Codex Quota Watcher: Quá thời gian chờ mở khóa (TIMEOUT), tự tắt máy sau 60s "
+            "để tiết kiệm điện. Chạy shutdown /a để hủy."
+        )
+        try:
+            proc = subprocess.run(
+                ["shutdown", "/s", "/t", "60", "/c", msg],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            if proc.returncode == 0:
+                logger.warning("Đã hẹn tắt máy sau 60s do TIMEOUT (dùng 'shutdown /a' để hủy).")
+                return True, "Đã hẹn tắt máy sau 60s (chạy 'shutdown /a' để hủy)."
+            return False, f"Lệnh shutdown lỗi ({proc.returncode}): {(proc.stderr or proc.stdout or '').strip()}"
+        except Exception as e:
+            return False, f"Lỗi gọi shutdown: {e}"
+
+    # action == "sleep": wait 30s interruptibly; cancel if user touches mouse/keyboard
+    logger.warning("TIMEOUT -> sẽ tự đưa máy vào Sleep sau 30s nếu không có thao tác người dùng...")
+    end_t = time.monotonic() + 30.0
+    while time.monotonic() < end_t:
+        if stop_event.is_set():
+            return False, "Đã hủy tự Sleep vì ứng dụng đang đóng."
+        time.sleep(min(0.5, max(0.05, end_t - time.monotonic())))
+    if get_user_idle_seconds() < 25.0:
+        logger.info("Phát hiện người dùng đang thao tác -> hủy tự Sleep sau TIMEOUT.")
+        return False, "Đã hủy tự Sleep do người dùng đang thao tác máy."
+    try:
+        ok = bool(
+            ctypes.windll.powrprof.SetSuspendState(
+                ctypes.c_bool(False), ctypes.c_bool(False), ctypes.c_bool(False)
+            )
+        )
+        return ok, "Đã đưa máy vào Sleep do TIMEOUT." if ok else "SetSuspendState trả về False."
+    except Exception as e:
+        return False, f"Lỗi khi tự Sleep sau TIMEOUT: {e}"
+
+
+def check_internet_connection(timeout: float = 2.5) -> bool:
+    """Fast TCP:443 reachability check before submitting a resume prompt."""
+    for host in ("api.openai.com", "1.1.1.1", "8.8.8.8"):
+        sock: socket.socket | None = None
+        try:
+            sock = socket.create_connection((host, 443), timeout=timeout)
+            return True
+        except OSError:
+            continue
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+    return False
+
+
+def _clean_thread_label(name: str, title: str, first_msg: str, cwd: str) -> str:
+    cand = (name or "").strip()
+    if not cand:
+        raw_title = (title or "").strip()
+        if raw_title.lower().startswith("# files pasted by the user"):
+            m_q = re.search(r'"([^"]+)"', raw_title)
+            cand = m_q.group(1).strip() if m_q else ""
+        else:
+            cand = raw_title
+    if not cand:
+        cand = (first_msg or "").strip()
+    cand = re.sub(r"\s+", " ", cand).strip()
+    if not cand and cwd:
+        clean_cwd = cwd.replace("\\\\?\\", "")
+        cand = Path(clean_cwd).name or clean_cwd
+    if len(cand) > 56:
+        cand = cand[:53].rstrip() + "..."
+    return cand
+
+
+def list_recent_codex_threads(config: dict[str, Any], limit: int = 6) -> list[dict[str, Any]]:
+    """Read recent non-archived, non-subagent Codex threads from state_5.sqlite (read-only)."""
+    override = str(config.get("codex_state_dir") or "").strip()
+    codex_dir = Path(override) if override else (Path.home() / ".codex")
+    db_path = codex_dir / "state_5.sqlite"
+    if not db_path.exists():
+        return []
+    con: sqlite3.Connection | None = None
+    try:
+        uri = f"file:{db_path.as_posix()}?mode=ro"
+        con = sqlite3.connect(uri, uri=True, timeout=0.5)
+        cols = {str(r[1]) for r in con.execute("PRAGMA table_info(threads)").fetchall()}
+        if "id" not in cols or "updated_at" not in cols:
+            return []
+
+        def col_expr(col: str, default: str = "''") -> str:
+            return f"COALESCE({col}, {default})" if col in cols else default
+
+        where_parts: list[str] = []
+        if "archived" in cols:
+            where_parts.append("COALESCE(archived, 0) = 0")
+        if "source" in cols:
+            where_parts.append("LOWER(COALESCE(source, '')) NOT LIKE '%subagent%'")
+        where_sql = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
+        sql = (
+            f"SELECT id, {col_expr('name')}, {col_expr('title')}, "
+            f"{col_expr('first_user_message')}, updated_at, {col_expr('cwd')} "
+            f"FROM threads {where_sql} ORDER BY updated_at DESC LIMIT ?"
+        )
+        rows = con.execute(sql, (max(1, int(limit)),)).fetchall()
+        results: list[dict[str, Any]] = []
+        for tid, name, title, first_msg, updated_at, cwd in rows:
+            label = _clean_thread_label(str(name), str(title), str(first_msg), str(cwd))
+            try:
+                uval = float(updated_at or 0)
+                if uval > 1e11:
+                    uval /= 1000.0
+                ustr = datetime.datetime.fromtimestamp(uval).strftime("%d/%m %H:%M") if uval > 0 else "—"
+            except Exception:
+                ustr = "—"
+            results.append(
+                {
+                    "id": str(tid),
+                    "label": label or str(tid)[:8],
+                    "updated_str": ustr,
+                    "cwd": str(cwd).replace("\\\\?\\", ""),
+                }
+            )
+        return results
+    except Exception:
+        return []
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except Exception:
+                pass
+
+
+def save_failure_diagnostic_bundle(
+    base_dir: Path,
+    stage: str,
+    attempt: int,
+    reason: str,
+    snap: ZoneSnapshot | None,
+    bgr_img: np.ndarray | None,
+    quota_summary: str,
+    max_keep: int = 10,
+) -> Path | None:
+    """Save compact black-box text + optional PNG snapshot on repeated Bước A/C failures."""
+    try:
+        out_dir = base_dir / "debug_failures"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        safe_stage = re.sub(r"[^a-zA-Z0-9_-]", "_", stage or "err")
+        stem = f"{ts}_{safe_stage}_try{attempt}"
+        txt_path = out_dir / f"{stem}.txt"
+        body = (
+            f"Timestamp: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
+            f"Stage: {stage}\n"
+            f"Attempt: {attempt}\n"
+            f"Reason: {reason}\n"
+            f"Quota: {quota_summary}\n"
+            f"WindowRect: {snap.window_rect if snap else '—'}\n"
+            f"CaptureSource: {snap.capture_source if snap else '—'}\n"
+            f"\n--- BANNER TEXT ---\n{snap.banner_text if snap else '(None)'}\n"
+            f"\n--- INPUT TEXT ---\n{snap.input_text if snap else '(None)'}\n"
+            f"\n--- CHAT TEXT ---\n{snap.chat_text if snap else '(None)'}\n"
+        )
+        txt_path.write_text(body, encoding="utf-8")
+
+        if bgr_img is not None and isinstance(bgr_img, np.ndarray) and bgr_img.size > 0 and bgr_img.ndim == 3:
+            from PIL import Image
+
+            rgb = bgr_img[:, :, ::-1]
+            Image.fromarray(rgb).save(out_dir / f"{stem}.png")
+
+        keep = max(1, int(max_keep))
+        txt_files = sorted(out_dir.glob("*.txt"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for old_txt in txt_files[keep:]:
+            old_png = old_txt.with_suffix(".png")
+            try:
+                old_txt.unlink(missing_ok=True)
+            except OSError:
+                pass
+            try:
+                old_png.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return txt_path
+    except Exception:
+        return None
+
+
+def check_windows_lock_screen_risk() -> tuple[bool, str]:
+    """Check whether Windows screensaver lock is enabled for the current user."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Control Panel\Desktop") as key:
+            active_val = "0"
+            secure_val = "0"
+            try:
+                active_val = str(winreg.QueryValueEx(key, "ScreenSaveActive")[0]).strip()
+            except OSError:
+                pass
+            try:
+                secure_val = str(winreg.QueryValueEx(key, "ScreenSaverIsSecure")[0]).strip()
+            except OSError:
+                pass
+            if active_val == "1" and secure_val == "1":
+                return False, "Đang bật trình bảo vệ màn hình có khóa (Lock Screen)."
+            if active_val == "1":
+                return True, "ScreenSaver đang bật nhưng không đặt mật khẩu khóa."
+            return True, "ScreenSaver đang tắt (an toàn cho tự động hóa GUI)."
+    except Exception as e:
+        return False, f"Không đọc được cấu hình Lock Screen: {e}"
+
+
+def run_preflight_check(config: dict[str, Any]) -> list[dict[str, str]]:
+    """Run a 7-point unattended overnight readiness check."""
+    checks: list[dict[str, str]] = []
+    app_name = str(config.get("target_app") or "Codex")
+
+    # 1. Codex processes
+    proc_names, _, _, _ = resolve_target_config(config)
+    procs = find_codex_processes(proc_names) if app_name.lower() == "codex" else []
+    if app_name.lower() == "codex":
+        if len(procs) == 1:
+            checks.append({"name": "1. Tiến trình Codex", "level": "ok", "detail": f"1 phiên sạch (PID {procs[0]['pid']})."})
+        elif len(procs) == 0:
+            checks.append({"name": "1. Tiến trình Codex", "level": "warn", "detail": "Đang tắt (tool sẽ tự mở khi tới giờ)."})
+        else:
+            pids = ", ".join(str(p["pid"]) for p in procs)
+            checks.append({"name": "1. Tiến trình Codex", "level": "warn", "detail": f"Có {len(procs)} tiến trình ({pids}) -> dễ trùng khóa."})
+    else:
+        win = find_codex_window(config, include_hidden=True)
+        checks.append({
+            "name": f"1. Cửa sổ {app_name}",
+            "level": "ok" if win else "warn",
+            "detail": f"Đã thấy '{win.title}'" if win else f"Chưa thấy cửa sổ {app_name}.",
+        })
+
+    # 2. Local telemetry
+    qsnap = read_codex_local_quota(config)
+    if qsnap is not None:
+        r_str = qsnap.primary_resets_at.strftime("%H:%M:%S") if qsnap.primary_resets_at else "—"
+        w_str = f" • Tuần {qsnap.secondary_remaining_percent:.0f}%" if qsnap.secondary_remaining_percent is not None else ""
+        checks.append({
+            "name": "2. Telemetry cục bộ",
+            "level": "ok",
+            "detail": f"5h còn {qsnap.primary_remaining_percent:.0f}% (hồi {r_str}){w_str}.",
+        })
+    else:
+        checks.append({"name": "2. Telemetry cục bộ", "level": "warn", "detail": "Không đọc được ~/.codex (chỉ dựa vào OCR)."})
+
+    # 3. Prompt
+    prompt = str(config.get("resume_prompt") or "").strip()
+    if not prompt:
+        checks.append({"name": "3. Prompt tiếp tục", "level": "fail", "detail": "Prompt đang trống!"})
+    elif len(prompt) > 400:
+        checks.append({
+            "name": "3. Prompt tiếp tục",
+            "level": "ok",
+            "detail": f"{len(prompt):,} ký tự (đã bật bảo vệ thẻ 'Văn bản đã dán.txt').".replace(",", "."),
+        })
+    else:
+        checks.append({"name": "3. Prompt tiếp tục", "level": "ok", "detail": f"{len(prompt)} ký tự."})
+
+    # 4. Target chat pinned
+    tchat = str(config.get("target_chat_name") or "").strip()
+    if tchat:
+        checks.append({"name": "4. Đoạn chat mục tiêu", "level": "ok", "detail": f"Đã ghim: '{tchat}'."})
+    else:
+        checks.append({"name": "4. Đoạn chat mục tiêu", "level": "warn", "detail": "Chưa ghim (sẽ gửi vào đoạn chat đang mở)."})
+
+    # 5. Internet
+    net_ok = check_internet_connection(timeout=2.5)
+    checks.append({
+        "name": "5. Kết nối Internet",
+        "level": "ok" if net_ok else "fail",
+        "detail": "Kết nối tốt tới OpenAI / DNS." if net_ok else "Không kết nối được Internet (TCP 443).",
+    })
+
+    # 6. Power & display savings
+    parts: list[str] = []
+    lvl = "ok"
+    if config.get("allow_display_off_while_waiting", True) and config.get("force_display_off_in_countdown", True):
+        parts.append("Ép tắt màn")
+    elif config.get("allow_display_off_while_waiting", True):
+        parts.append("Tắt màn mềm")
+    else:
+        parts.append("Giữ màn sáng")
+    if config.get("eco_power_plan_in_countdown", True):
+        parts.append("Power saver")
+    if config.get("s3_sleep_wake_in_countdown", False):
+        s3_ok, rtc_ok, s3_msg = check_s3_wake_capability()
+        parts.append(f"S3 ({s3_msg})")
+        if not (s3_ok and rtc_ok):
+            lvl = "warn"
+    t_act = str(config.get("timeout_power_action") or "none").lower()
+    if t_act in ("sleep", "shutdown"):
+        parts.append(f"TIMEOUT: {'Ngủ S3' if t_act == 'sleep' else 'Tắt máy'}")
+    checks.append({"name": "6. Năng lượng & Màn hình", "level": lvl, "detail": " • ".join(parts)})
+
+    # 7. Windows lock screen
+    lock_ok, lock_msg = check_windows_lock_screen_risk()
+    checks.append({
+        "name": "7. Khóa màn hình Windows",
+        "level": "ok" if lock_ok else "warn",
+        "detail": lock_msg,
+    })
+    return checks
+
 
 def discover_codex_executable(config: dict[str, Any]) -> str | None:
     """Find Codex (or target app) executable/shortcut from config override or standard Windows paths."""
@@ -1105,24 +1642,40 @@ def get_current_desktop_name() -> str:
 
 
 def find_codex_processes(process_names: list[str]) -> list[dict[str, Any]]:
-    """Return running Codex Desktop process entries."""
+    """Return running main Codex Desktop GUI process entries (excluding CLI daemons & services)."""
     target_names = {n.lower() for n in process_names}
     results: list[dict[str, Any]] = []
     for proc in psutil.process_iter(["pid", "name", "exe", "cmdline"]):
         try:
             name = (proc.info.get("name") or "").lower()
             exe = proc.info.get("exe") or ""
-            if name in target_names or "openai.codex" in exe.lower():
-                cmdline = " ".join(proc.info.get("cmdline") or [])
-                if "--type=" not in cmdline:
-                    results.append(
-                        {
-                            "pid": proc.info["pid"],
-                            "name": proc.info.get("name") or "",
-                            "exe": exe,
-                            "cmdline": cmdline,
-                        }
-                    )
+            exe_l = exe.lower()
+            cmdline = " ".join(proc.info.get("cmdline") or [])
+            cmd_l = cmdline.lower()
+
+            if any(tok in name for tok in ("sandbox", "service", "crashpad", "node_repl")):
+                continue
+            if name == "codex.exe" and (
+                "\\openai\\codex\\bin\\" in exe_l
+                or "/openai/codex/bin/" in exe_l
+                or any(
+                    tok in cmd_l
+                    for tok in ("app-server", "exec-server", "mcp-server", " --stdio", " exec ", " queue ")
+                )
+            ):
+                continue
+
+            if (name in target_names or ("openai.codex" in exe_l and name in ("chatgpt.exe", "codex.exe"))) and (
+                "--type=" not in cmd_l
+            ):
+                results.append(
+                    {
+                        "pid": proc.info["pid"],
+                        "name": proc.info.get("name") or "",
+                        "exe": exe,
+                        "cmdline": cmdline,
+                    }
+                )
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
     return results
@@ -1165,9 +1718,16 @@ def cleanup_duplicate_codex_instances(active_pid: int, config: dict[str, Any]) -
     if len(pids) < 2 or int(active_pid) not in pids:
         return []
 
+    active_tree: set[int] = {int(active_pid)}
+    try:
+        for ch in psutil.Process(int(active_pid)).children(recursive=True):
+            active_tree.add(int(ch.pid))
+    except (psutil.NoSuchProcess, psutil.AccessDenied):
+        pass
+
     killed: list[int] = []
     for pid in sorted(pids):
-        if pid == int(active_pid):
+        if pid in active_tree:
             continue
         try:
             parent = psutil.Process(pid)
@@ -1326,8 +1886,16 @@ def activate_window(hwnd: int) -> bool:
     return True
 
 
-def paste_and_submit(prompt: str) -> None:
-    """Paste UTF-8 text into focused input using clipboard (preserving old clipboard) and press Enter."""
+def paste_and_submit(prompt: str, expected_hwnd: int | None = None) -> bool:
+    """Paste UTF-8 text into focused input (verifying foreground HWND first) and press Enter."""
+    if expected_hwnd is not None:
+        fg = int(user32.GetForegroundWindow())
+        if fg != int(expected_hwnd):
+            activate_window(expected_hwnd)
+            fg = int(user32.GetForegroundWindow())
+            if fg != int(expected_hwnd):
+                return False
+
     prev_clip: str | None = None
     try:
         prev_clip = pyperclip.paste()
@@ -1336,13 +1904,14 @@ def paste_and_submit(prompt: str) -> None:
 
     try:
         pyperclip.copy(prompt)
-        time.sleep(0.08)
+        time.sleep(0.10)
         pyautogui.hotkey("ctrl", "a")
         time.sleep(0.08)
         pyautogui.hotkey("ctrl", "v")
-        time.sleep(0.65 if len(prompt) > 400 else 0.30)
+        time.sleep(1.25 if len(prompt) > 400 else 0.35)
         pyautogui.press("enter")
-        time.sleep(0.45)
+        time.sleep(0.55)
+        return True
     finally:
         if prev_clip is not None:
             try:
@@ -1440,11 +2009,19 @@ def _unique_significant_words(words: list[str], min_len: int = 4) -> list[str]:
 
 
 def is_prompt_still_in_input(input_text: str, prompt: str, placeholders: list[str]) -> bool:
-    """Return True if the input box still contains the pasted prompt (supports long scrolled prompts)."""
+    """Return True if input box still contains prompt text or a Codex pasted-text attachment pill."""
     if not input_text or not input_text.strip():
         return False
     norm_in = normalize_text(input_text)
     comp_in = compact_text(input_text)
+
+    # Check Codex attachment pill (e.g. "Văn bản đã dán.txt") BEFORE placeholder check,
+    # because the placeholder stays visible underneath an unsubmitted attachment pill.
+    if any(m in norm_in or m.replace(" ", "") in comp_in for m in ATTACHMENT_PILL_MARKERS):
+        return True
+    if ".txt" in norm_in and ("dan" in norm_in or "pasted" in norm_in):
+        return True
+
     norm_prompt = normalize_text(prompt)
     comp_prompt = compact_text(prompt)
 
@@ -2423,34 +3000,48 @@ class OCRBackend(BaseBackend):
             click_y = max(win.rect[1] + 50, win.rect[3] - off_y)
 
         # Double-click focus sequence ensures both Chromium window & Lexical/ProseMirror editor take focus
+        activate_window(win.hwnd)
         pyautogui.click(click_x, click_y)
         time.sleep(0.15)
         pyautogui.click(click_x, click_y)
         time.sleep(0.18)
-        paste_and_submit(prompt)
+        if not paste_and_submit(prompt, expected_hwnd=win.hwnd):
+            self.logger.warning(
+                "Hủy dán prompt vì cửa sổ đích (HWND=%s) không còn giữ focus (tránh dán nhầm ứng dụng khác).",
+                win.hwnd,
+            )
+            return False
 
-        # Wait briefly and check if input still has the prompt; retry Enter then click blue send button if needed
-        time.sleep(1.8)
+        # Wait for Codex to finish turning long prompts into attachment pills & check if still stuck
+        time.sleep(2.0)
         post_input_snap = self.capture_zones(win, prefer_mss=True)
         if post_input_snap and is_prompt_still_in_input(post_input_snap.input_text, prompt, placeholders):
-            pyautogui.press("enter")
-            time.sleep(0.7)
+            if int(user32.GetForegroundWindow()) != int(win.hwnd):
+                activate_window(win.hwnd)
+            if int(user32.GetForegroundWindow()) == int(win.hwnd):
+                pyautogui.click(click_x, click_y)
+                time.sleep(0.15)
+                pyautogui.press("enter")
+                time.sleep(0.9)
             post_input_snap2 = self.capture_zones(win, prefer_mss=True)
             if post_input_snap2 and is_prompt_still_in_input(post_input_snap2.input_text, prompt, placeholders):
-                btn_pt = None
-                try:
-                    m_arr, mx, my, _ = self.capture_window_image(win, prefer_mss=True)
-                    btn_pt = self._find_blue_send_button(m_arr, origin_x=mx, origin_y=my)
-                except Exception:
+                if int(user32.GetForegroundWindow()) != int(win.hwnd):
+                    activate_window(win.hwnd)
+                if int(user32.GetForegroundWindow()) == int(win.hwnd):
                     btn_pt = None
-                if btn_pt is not None:
-                    pyautogui.click(btn_pt[0], btn_pt[1])
-                else:
-                    win_w = win.rect[2] - win.rect[0]
-                    send_x = win.rect[0] + min(win_w - 65, int(win_w * 0.88))
-                    send_y = max(win.rect[1] + 60, win.rect[3] - 48)
-                    pyautogui.click(send_x, send_y)
-                time.sleep(0.4)
+                    try:
+                        m_arr, mx, my, _ = self.capture_window_image(win, prefer_mss=True)
+                        btn_pt = self._find_blue_send_button(m_arr, origin_x=mx, origin_y=my)
+                    except Exception:
+                        btn_pt = None
+                    if btn_pt is not None:
+                        pyautogui.click(btn_pt[0], btn_pt[1])
+                    else:
+                        win_w = win.rect[2] - win.rect[0]
+                        send_x = win.rect[0] + min(win_w - 65, int(win_w * 0.88))
+                        send_y = max(win.rect[1] + 60, win.rect[3] - 48)
+                        pyautogui.click(send_x, send_y)
+                    time.sleep(0.4)
         return True
 
     def analyze_target_chat_in_image(
@@ -2754,6 +3345,7 @@ class WatcherEngine:
         hist_path = hist_cfg if hist_cfg.is_absolute() else (self.config_path.parent / hist_cfg)
         self.history = HistoryStore(hist_path)
         self.keep_awake = KeepAwake()
+        self.power_plan = PowerPlanController()
 
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -2982,6 +3574,7 @@ class WatcherEngine:
     def pause(self) -> None:
         self._pause_event.set()
         self.is_paused = True
+        self.power_plan.restore_original_plan()
         self._log("INFO", "Đã tạm dừng canh quota.")
         self._status("PAUSED", "Đã tạm dừng", "Bấm 'Bật canh' để tiếp tục theo dõi")
 
@@ -3008,6 +3601,7 @@ class WatcherEngine:
         self._stop_event.set()
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=4.0)
+        self.power_plan.restore_original_plan()
         self.keep_awake.disable()
         self.is_running = False
 
@@ -3072,6 +3666,47 @@ class WatcherEngine:
             if not keep_display_held:
                 self._release_display_if_allowed(cfg)
 
+    def _maybe_save_failure_bundle(
+        self,
+        ocr_backend: OCRBackend,
+        win: WindowInfo | None,
+        cfg: dict[str, Any],
+        stage: str,
+        attempt: int,
+        reason: str,
+        snap: ZoneSnapshot | None,
+    ) -> None:
+        if self.dry_run or not cfg.get("save_failure_diagnostics", True):
+            return
+        if not (attempt in (2, 5, 8) or (attempt > 8 and attempt % 5 == 0)):
+            return
+        bgr_img: np.ndarray | None = None
+        if win is not None:
+            try:
+                arr, _, _, _ = ocr_backend.capture_window_image(win, prefer_mss=True)
+                if isinstance(arr, np.ndarray) and arr.size > 0:
+                    bgr_img = arr
+            except Exception:
+                bgr_img = None
+        qi = self.get_last_quota_info()
+        qsum = (
+            f"5h còn {qi['five_hour_remaining']:.0f}% (hồi {qi['five_hour_reset_str']})"
+            if qi.get("available")
+            else "—"
+        )
+        saved = save_failure_diagnostic_bundle(
+            base_dir=self.config_path.parent,
+            stage=stage,
+            attempt=attempt,
+            reason=reason,
+            snap=snap,
+            bgr_img=bgr_img,
+            quota_summary=qsum,
+            max_keep=int(cfg.get("failure_diagnostics_max_keep", 10)),
+        )
+        if saved is not None:
+            self._log("INFO", f"[Hộp đen] Đã lưu ảnh + OCR chẩn đoán: {saved.name}")
+
     def _run_verify_until_success(
         self,
         ocr_backend: OCRBackend,
@@ -3089,6 +3724,7 @@ class WatcherEngine:
 
         deadline = time.monotonic() + (max_wait_min * 60)
         attempt = 0
+        send_fail_streak = 0
 
         try:
             while not self._stop_event.is_set():
@@ -3109,6 +3745,17 @@ class WatcherEngine:
                     )
                     if self.on_history_update:
                         self.on_history_update()
+                    timeout_action = str(cfg.get("timeout_power_action") or "none").strip().lower()
+                    if not manual_trigger and not self.dry_run and timeout_action in ("sleep", "shutdown"):
+                        label_act = "Tự tắt máy" if timeout_action == "shutdown" else "Tự Sleep"
+                        self._notify(
+                            f"TIMEOUT - {label_act}",
+                            f"Quá {max_wait_min}p chưa gửi được lệnh. Đang kích hoạt {label_act} để tiết kiệm điện.",
+                            "quota",
+                        )
+                        _, act_msg = execute_timeout_power_action(timeout_action, self._stop_event, self.logger)
+                        if act_msg:
+                            self._log("WARNING", act_msg)
                     return False
 
                 attempt += 1
@@ -3197,6 +3844,9 @@ class WatcherEngine:
                             "WARNING",
                             f"[Bước A - Lần #{attempt}] Đoạn chat đang mở trong ứng dụng khác -> chờ chu kỳ tiếp theo ({retry_interval}s)...",
                         )
+                        self._maybe_save_failure_bundle(
+                            ocr_backend, win, cfg, "stepA_app_lock", attempt, "Đang mở trong ứng dụng khác", pre
+                        )
                         self._release_display_if_allowed(cfg)
                         self._sleep_interruptible(retry_interval, break_on_pause=not manual_trigger)
                         continue
@@ -3243,9 +3893,22 @@ class WatcherEngine:
                             "INFO",
                             f"[Bước A - Lần #{attempt}] {target_app} chưa mở quota ({lock_reason}), thử lại sau {retry_interval}s...",
                         )
+                        self._maybe_save_failure_bundle(
+                            ocr_backend, win, cfg, "stepA_quota_lock", attempt, lock_reason, pre
+                        )
                         self._release_display_if_allowed(cfg)
                         self._sleep_interruptible(retry_interval, break_on_pause=not manual_trigger)
                         continue
+
+                # Kiểm tra mạng trước khi gửi lệnh để tránh gửi vào lúc mất mạng
+                if not self.dry_run and cfg.get("check_internet_before_send", True) and not check_internet_connection():
+                    self._log(
+                        "WARNING",
+                        f"[Bước B - Lần #{attempt}] Mất kết nối Internet -> chờ có mạng lại sau {retry_interval}s...",
+                    )
+                    self._release_display_if_allowed(cfg)
+                    self._sleep_interruptible(retry_interval, break_on_pause=not manual_trigger)
+                    continue
 
                 # Bước B: Đã mở khóa -> Gửi prompt
                 self._log("INFO", f"[Bước B - Lần #{attempt}] Không còn thẻ khóa chặn gửi -> đang dán & gửi prompt...")
@@ -3259,7 +3922,19 @@ class WatcherEngine:
 
                 pre_activity_ts = get_codex_latest_activity_epoch(cfg)
                 send_started_ts = time.time()
-                ocr_backend.send_prompt_safe(prompt, placeholders)
+                sent_ok = ocr_backend.send_prompt_safe(prompt, placeholders)
+                if sent_ok is False:
+                    send_fail_streak += 1
+                    self._log(
+                        "WARNING",
+                        f"[Bước B - Lần #{attempt}] Không gửi được (mất focus cửa sổ) -> thử lại sau {retry_interval}s...",
+                    )
+                    self._maybe_save_failure_bundle(
+                        ocr_backend, win, cfg, "stepB_focus_lost", attempt, "Mất focus trước khi dán prompt", pre
+                    )
+                    self._release_display_if_allowed(cfg)
+                    self._sleep_interruptible(retry_interval, break_on_pause=not manual_trigger)
+                    continue
 
                 # Bước C: Chờ 8-10s rồi xác nhận kép (OCR + Telemetry Codex)
                 self._log("INFO", f"[Bước C - Lần #{attempt}] Chờ {verify_wait}s để xác nhận tin nhắn đã gửi...")
@@ -3321,6 +3996,44 @@ class WatcherEngine:
                     "WARNING",
                     f"[Bước C - Chưa đạt] {vr.detail}. Thử lại sau {retry_interval}s...",
                 )
+                send_fail_streak += 1
+                self._maybe_save_failure_bundle(
+                    ocr_backend, win_after or win, cfg, "stepC_verify_fail", attempt, vr.detail, post
+                )
+                if not self.dry_run and cfg.get("auto_recover_frozen_codex", True):
+                    if send_fail_streak == 3:
+                        rw = find_codex_window(cfg)
+                        if rw:
+                            activate_window(rw.hwnd)
+                            if int(user32.GetForegroundWindow()) == int(rw.hwnd):
+                                pyautogui.hotkey("ctrl", "r")
+                                self._log(
+                                    "INFO",
+                                    "Đã gửi Ctrl+R làm mới giao diện Codex sau 3 lần gửi chưa phản hồi...",
+                                )
+                                self._sleep_interruptible(4.0, break_on_pause=False)
+                    elif send_fail_streak == 5 and target_app.lower() == "codex":
+                        rw = find_codex_window(cfg)
+                        if rw:
+                            self._log(
+                                "WARNING",
+                                "Codex vẫn chưa phản hồi sau 5 lần gửi -> khởi động lại sạch Codex 1 lần...",
+                            )
+                            try:
+                                proc = psutil.Process(rw.pid)
+                                children = proc.children(recursive=True)
+                                for ch in children:
+                                    try:
+                                        ch.terminate()
+                                    except Exception:
+                                        pass
+                                proc.terminate()
+                                psutil.wait_procs(children + [proc], timeout=4.0)
+                            except Exception:
+                                pass
+                            self._sleep_interruptible(2.0, break_on_pause=False)
+                            self.ensure_target_ready(launch_if_missing=True)
+                            self._sleep_interruptible(4.0, break_on_pause=False)
                 self._release_display_if_allowed(cfg)
                 self._sleep_interruptible(retry_interval, break_on_pause=not manual_trigger)
 
@@ -3558,56 +4271,109 @@ class WatcherEngine:
                     "quota",
                 )
 
-                # Đếm ngược tới wake_dt (cho phép màn hình tắt nếu đã bật tùy chọn, và đánh thức trước 30s)
+                # Đếm ngược tới wake_dt (tối ưu điện năng: Eco plan + ép tắt màn hình + tùy chọn ngủ thật S3)
                 self._release_display_if_allowed(cfg)
                 wake_before_s = max(5.0, float(cfg.get("wake_display_before_reset_seconds", 30)))
                 woke_before_reset = False
                 canceled_by_telemetry = False
+                eco_entered = False
+                s3_slept_this_cycle = False
+                last_monitor_off_ts = 0.0
                 last_live_refresh = time.monotonic()
-                while not self._stop_event.is_set():
-                    if self._pause_event.is_set() or self._send_now_event.is_set():
-                        break
-                    if self._scan_now_event.is_set():
-                        self._scan_now_event.clear()
-                        self._run_immediate_scan(ocr_backend)
-                    if time.monotonic() - last_live_refresh >= 15.0:
-                        last_live_refresh = time.monotonic()
+                try:
+                    while not self._stop_event.is_set():
+                        if self._pause_event.is_set() or self._send_now_event.is_set():
+                            break
+                        if self._scan_now_event.is_set():
+                            self._scan_now_event.clear()
+                            self._run_immediate_scan(ocr_backend)
+                        if time.monotonic() - last_live_refresh >= 15.0:
+                            last_live_refresh = time.monotonic()
+                            cur_cfg = self._get_cfg()
+                            qsnap_live = self._refresh_local_quota(cur_cfg)
+                            if is_preemptive_threshold:
+                                if should_cancel_preemptive_countdown(qsnap_live, cur_cfg):
+                                    self._log(
+                                        "INFO",
+                                        "Hủy đếm ngược chủ động do ngưỡng % thay đổi hoặc hạn mức đã được đặt lại.",
+                                    )
+                                    canceled_by_telemetry = True
+                                    break
+                        rem = (wake_dt - datetime.datetime.now()).total_seconds()
+                        if rem <= 0:
+                            break
+
                         cur_cfg = self._get_cfg()
-                        qsnap_live = self._refresh_local_quota(cur_cfg)
-                        if is_preemptive_threshold:
-                            if should_cancel_preemptive_countdown(qsnap_live, cur_cfg):
-                                self._log(
-                                    "INFO",
-                                    "Hủy đếm ngược chủ động do ngưỡng % thay đổi hoặc hạn mức đã được đặt lại.",
-                                )
-                                canceled_by_telemetry = True
-                                break
-                    rem = (wake_dt - datetime.datetime.now()).total_seconds()
-                    if rem <= 0:
-                        break
-                    if (
-                        cfg.get("allow_display_off_while_waiting", True)
-                        and not woke_before_reset
-                        and rem <= wake_before_s
-                    ):
-                        woke_before_reset = True
-                        self._wake_display_if_needed(cfg, f"trước giờ hồi quota {int(wake_before_s)}s", force=True)
-                    self._apply_keep_awake(force_display_on=woke_before_reset)
-                    if reset_dt is not None and datetime.datetime.now() >= reset_dt:
-                        self._status(
-                            "BUFFER",
-                            "Đang chờ đệm an toàn",
-                            f"Đã qua giờ hồi {reset_str} • Chờ +{buffer_seconds}s buffer (bấm 'Gửi ngay' để gửi luôn)",
-                            wake_dt,
-                        )
-                    else:
-                        self._status(
-                            "COUNTDOWN",
-                            "Đang đếm ngược hồi quota",
-                            f"Hồi lúc {reset_str} • Bắt đầu kiểm tra lúc {wake_str}",
-                            wake_dt,
-                        )
-                    self._sleep_interruptible(min(1.0, rem), break_on_pause=True)
+                        if not self.dry_run and rem > 120:
+                            if not eco_entered and cur_cfg.get("eco_power_plan_in_countdown", True):
+                                eco_entered = True
+                                ok_eco, msg_eco = self.power_plan.enter_eco_mode()
+                                if msg_eco:
+                                    self._log("INFO" if ok_eco else "WARNING", msg_eco)
+
+                            if (
+                                cur_cfg.get("s3_sleep_wake_in_countdown", False)
+                                and not s3_slept_this_cycle
+                                and rem > max(5, int(cur_cfg.get("s3_sleep_min_wait_minutes", 15))) * 60
+                                and get_user_idle_seconds() >= 45.0
+                            ):
+                                lead_s = max(60, int(cur_cfg.get("s3_wake_lead_seconds", 120)))
+                                sleep_dur = rem - lead_s
+                                if sleep_dur >= 60:
+                                    s3_slept_this_cycle = True
+                                    self._status(
+                                        "SLEEPING",
+                                        "Đang ngủ S3 tiết kiệm điện",
+                                        f"Tự tỉnh trước giờ hồi {lead_s}s • Hồi lúc {reset_str}",
+                                        wake_dt,
+                                    )
+                                    self.keep_awake.disable()
+                                    ok_s3, msg_s3 = sleep_pc_with_wake_timer(sleep_dur, self.logger)
+                                    self._log("INFO" if ok_s3 else "WARNING", msg_s3)
+                                    self.power_plan.restore_original_plan()
+                                    eco_entered = False
+                                    self._apply_keep_awake(force_display_on=False)
+                                    continue
+
+                            if (
+                                cur_cfg.get("allow_display_off_while_waiting", True)
+                                and cur_cfg.get("force_display_off_in_countdown", True)
+                                and get_user_idle_seconds() >= 25.0
+                                and (time.monotonic() - last_monitor_off_ts) >= 300.0
+                            ):
+                                last_monitor_off_ts = time.monotonic()
+                                if self.keep_awake.turn_off_monitor_now():
+                                    self._log(
+                                        "INFO",
+                                        "Đã ép tắt màn hình để tiết kiệm điện (SC_MONITORPOWER).",
+                                    )
+
+                        if (
+                            cur_cfg.get("allow_display_off_while_waiting", True)
+                            and not woke_before_reset
+                            and rem <= wake_before_s
+                        ):
+                            woke_before_reset = True
+                            self.power_plan.restore_original_plan()
+                            self._wake_display_if_needed(cur_cfg, f"trước giờ hồi quota {int(wake_before_s)}s", force=True)
+                        self._apply_keep_awake(force_display_on=woke_before_reset)
+                        if reset_dt is not None and datetime.datetime.now() >= reset_dt:
+                            self._status(
+                                "BUFFER",
+                                "Đang chờ đệm an toàn",
+                                f"Đã qua giờ hồi {reset_str} • Chờ +{buffer_seconds}s buffer (bấm 'Gửi ngay' để gửi luôn)",
+                                wake_dt,
+                            )
+                        else:
+                            self._status(
+                                "COUNTDOWN",
+                                "Đang đếm ngược hồi quota",
+                                f"Hồi lúc {reset_str} • Bắt đầu kiểm tra lúc {wake_str}",
+                                wake_dt,
+                            )
+                        self._sleep_interruptible(min(1.0, rem), break_on_pause=True)
+                finally:
+                    self.power_plan.restore_original_plan()
 
                 if self._stop_event.is_set():
                     break
@@ -3629,6 +4395,7 @@ class WatcherEngine:
                         continue
                 self._sleep_interruptible(cooldown, break_on_pause=True)
         finally:
+            self.power_plan.restore_original_plan()
             self.keep_awake.disable()
             ocr_backend.close()
             self.is_running = False
