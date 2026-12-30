@@ -98,8 +98,6 @@
     "dùng lượt đặt lại",
     "đặt lại giới hạn sử dụng",
     "nhận thêm lượt sử dụng",
-    "nâng cấp gói",
-    "thêm credit",
     "chờ đến",
     "đợi đến",
     "cho den",
@@ -109,9 +107,7 @@
     "usage limit",
     "rate limit",
     "out of usage",
-    "add credits",
-    "use reset",
-    "upgrade to continue"
+    "use reset"
   ],
   "quota_keywords": [
     "hạn mức của bạn",

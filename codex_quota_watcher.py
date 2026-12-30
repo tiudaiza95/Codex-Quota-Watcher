@@ -134,8 +134,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "dùng lượt đặt lại",
         "đặt lại giới hạn sử dụng",
         "nhận thêm lượt sử dụng",
-        "nâng cấp gói",
-        "thêm credit",
         "chờ đến",
         "đợi đến",
         "cho den",
@@ -145,9 +143,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "usage limit",
         "rate limit",
         "out of usage",
-        "add credits",
         "use reset",
-        "upgrade to continue",
     ],
     "quota_keywords": [
         "hạn mức của bạn",
@@ -364,6 +360,8 @@ def compact_text(text: str) -> str:
 RESET_COMPLETED_PHRASES = (
     "gioi han su dung da duoc dat lai",
     "gioi han su dung da dat lai",
+    "gioi han su dung da",
+    "gidi han su dung da",
     "da dat lai gioi han su dung",
     "usage limits reset",
     "usage limit has been reset",
@@ -872,6 +870,73 @@ def should_cancel_preemptive_countdown(
         return False
     if threshold <= 0.0 or qsnap_live.primary_remaining_percent > threshold:
         return True
+    return False
+
+
+def get_codex_latest_activity_epoch(config: dict[str, Any]) -> float:
+    """Return latest local Codex thread/rate-limit activity timestamp as a UNIX epoch float."""
+    if not config.get("enable_local_quota_telemetry", True):
+        return 0.0
+    if str(config.get("target_app") or "Codex").strip().lower() != "codex":
+        return 0.0
+    override = str(config.get("codex_state_dir") or "").strip()
+    codex_dir = Path(override) if override else (Path.home() / ".codex")
+    best = 0.0
+    db_path = codex_dir / "state_5.sqlite"
+    if db_path.exists():
+        con: sqlite3.Connection | None = None
+        try:
+            uri = f"file:{db_path.as_posix()}?mode=ro"
+            con = sqlite3.connect(uri, uri=True, timeout=0.5)
+            row = con.execute("SELECT MAX(updated_at) FROM threads").fetchone()
+            if row and row[0] is not None:
+                val = float(row[0])
+                if val > 1e11:
+                    val /= 1000.0
+                best = max(best, val)
+        except Exception:
+            pass
+        finally:
+            if con is not None:
+                try:
+                    con.close()
+                except Exception:
+                    pass
+    try:
+        qsnap = read_codex_local_quota(config)
+        if qsnap is not None:
+            best = max(best, qsnap.event_timestamp.timestamp())
+    except Exception:
+        pass
+    return best
+
+
+def has_future_ocr_reset(
+    banner_text: str,
+    config: dict[str, Any],
+    now: datetime.datetime | None = None,
+) -> bool:
+    """Return True if banner_text specifies a reset time strictly in the future (> 60s from now)."""
+    if not banner_text:
+        return False
+    notice = parse_quota_notice(banner_text, config, resume_prompt=None)
+    if notice is None:
+        return False
+    if notice.relative_seconds is not None and notice.relative_seconds > 60:
+        return True
+    if notice.hour is not None and notice.minute is not None:
+        now_local = now or datetime.datetime.now()
+        cand = now_local.replace(hour=notice.hour, minute=notice.minute, second=0, microsecond=0)
+        diff_s = (cand - now_local).total_seconds()
+        if diff_s < -12 * 3600:
+            cand += datetime.timedelta(days=1)
+        elif diff_s > 12 * 3600:
+            cand -= datetime.timedelta(days=1)
+        diff_s = (cand - now_local).total_seconds()
+        if -7200 <= diff_s <= 60:
+            return False
+        if 60 < diff_s <= 10 * 3600:
+            return True
     return False
 
 
@@ -1417,8 +1482,8 @@ def evaluate_send_verification(
     """Verify Step C: input cleared + no new quota banner + visible chat/processing change."""
     _, _, placeholders, _ = resolve_target_config(config)
     input_cleared = not is_prompt_still_in_input(post.input_text, prompt, placeholders)
+    pre_locked, pre_lock_reason = is_quota_locked(pre.banner_text, config)
     locked, lock_reason = is_quota_locked(post.banner_text, config)
-    no_new_quota = not locked
 
     pre_chat_n = normalize_text(pre.chat_text)
     post_chat_n = normalize_text(post.chat_text)
@@ -1453,6 +1518,15 @@ def evaluate_send_verification(
         thumb_diff = float(np.mean(np.abs(post.chat_thumb.astype(np.float32) - pre.chat_thumb.astype(np.float32))))
 
     chat_changed = prompt_in_chat or processing_started or text_diff or (thumb_diff > 2.0)
+    stale_same_lock = (
+        locked
+        and pre_locked
+        and normalize_text(lock_reason) == normalize_text(pre_lock_reason)
+        and not has_future_ocr_reset(post.banner_text, config)
+        and input_cleared
+        and chat_changed
+    )
+    no_new_quota = (not locked) or stale_same_lock
     verified = input_cleared and no_new_quota and chat_changed
 
     reasons: list[str] = []
@@ -2035,20 +2109,26 @@ class OCRBackend(BaseBackend):
             arr = np.array(shot)[:, :, :3]
             return arr, left, top
 
+    def _main_pane_left_x(self, width: int) -> int:
+        if width >= 1000 and str(self.config.get("target_app") or "Codex").strip().lower() == "codex":
+            return int(width * 0.20)
+        return 0
+
     def scan_banner_zone(
         self,
         full_bgr: np.ndarray,
         origin_x: int = 0,
         origin_y: int = 0,
     ) -> tuple[str, list[OCRBox]]:
-        """Scan ONLY the lower floating-banner + input zone to avoid upper chat history false positives."""
-        h = full_bgr.shape[0]
-        banner_ratio = min(0.8, max(0.25, float(self.config.get("ocr_banner_zone_ratio", 0.48))))
+        """Scan ONLY the lower main-pane floating-banner + input zone (excluding left sidebar)."""
+        h, w = full_bgr.shape[:2]
+        x0 = self._main_pane_left_x(w)
+        banner_ratio = min(0.8, max(0.25, float(self.config.get("ocr_banner_zone_ratio", 0.52))))
         split_y = int(h * (1.0 - banner_ratio))
         if split_y <= 20 or (h - split_y) < 40:
-            return self.extract_text_from_image(full_bgr, origin_x=origin_x, origin_y=origin_y)
-        banner_bgr = full_bgr[split_y:, :, :]
-        return self.extract_text_from_image(banner_bgr, origin_x=origin_x, origin_y=origin_y + split_y)
+            return self.extract_text_from_image(full_bgr[:, x0:, :], origin_x=origin_x + x0, origin_y=origin_y)
+        banner_bgr = full_bgr[split_y:, x0:, :]
+        return self.extract_text_from_image(banner_bgr, origin_x=origin_x + x0, origin_y=origin_y + split_y)
 
     def scan_image_regions(
         self,
@@ -2105,6 +2185,7 @@ class OCRBackend(BaseBackend):
     ) -> ZoneSnapshot:
         """Extract banner, input, and chat zones from a full window BGR image."""
         h, w = full_bgr.shape[:2]
+        x0 = self._main_pane_left_x(w)
         banner_ratio = min(0.8, max(0.25, float(self.config.get("ocr_banner_zone_ratio", 0.52))))
         input_ratio = min(0.45, max(0.12, float(self.config.get("ocr_input_zone_ratio", 0.22))))
         chat_top_ratio = min(0.6, max(0.05, float(self.config.get("ocr_chat_zone_top_ratio", 0.25))))
@@ -2114,13 +2195,13 @@ class OCRBackend(BaseBackend):
         chat_top_y = min(input_split_y, int(h * chat_top_ratio))
 
         banner_text, banner_boxes = self.extract_text_from_image(
-            full_bgr[banner_split_y:, :, :], origin_x=origin_x, origin_y=origin_y + banner_split_y
+            full_bgr[banner_split_y:, x0:, :], origin_x=origin_x + x0, origin_y=origin_y + banner_split_y
         )
 
         # Codex 26.1215+ may render a centered reset modal above the bottom banner zone
         if self.config.get("ocr_check_center_modal", True) and not is_quota_locked(banner_text, self.config)[0]:
             my0, my1 = int(h * 0.20), int(h * 0.62)
-            mx0, mx1 = int(w * 0.20), int(w * 0.86)
+            mx0, mx1 = max(x0, int(w * 0.20)), int(w * 0.86)
             if (my1 - my0) >= 60 and (mx1 - mx0) >= 120:
                 modal_text, modal_boxes = self.extract_text_from_image(
                     full_bgr[my0:my1, mx0:mx1, :], origin_x=origin_x + mx0, origin_y=origin_y + my0
@@ -2136,14 +2217,14 @@ class OCRBackend(BaseBackend):
         if not input_boxes:
             # Also OCR strict input crop if needed
             _, input_boxes = self.extract_text_from_image(
-                full_bgr[input_split_y:, :, :], origin_x=origin_x, origin_y=origin_y + input_split_y
+                full_bgr[input_split_y:, x0:, :], origin_x=origin_x + x0, origin_y=origin_y + input_split_y
             )
         input_text = "\n".join(b.text for b in input_boxes)
 
-        chat_crop = full_bgr[chat_top_y:input_split_y, :, :]
+        chat_crop = full_bgr[chat_top_y:input_split_y, x0:, :]
         if chat_crop.shape[0] >= 30:
             chat_text, chat_boxes = self.extract_text_from_image(
-                chat_crop, origin_x=origin_x, origin_y=origin_y + chat_top_y
+                chat_crop, origin_x=origin_x + x0, origin_y=origin_y + chat_top_y
             )
         else:
             chat_text, chat_boxes = "", []
@@ -2294,8 +2375,26 @@ class OCRBackend(BaseBackend):
     def send_prompt(self, prompt: str, placeholders: list[str]) -> bool:
         return self.send_prompt_safe(prompt, placeholders)
 
+    @staticmethod
+    def _find_blue_send_button(full_bgr: np.ndarray, origin_x: int = 0, origin_y: int = 0) -> tuple[int, int] | None:
+        if full_bgr.size == 0 or full_bgr.ndim != 3:
+            return None
+        h, w = full_bgr.shape[:2]
+        x0, x1 = int(w * 0.72), int(w * 0.96)
+        y0, y1 = max(0, h - 110), max(1, h - 14)
+        if x1 <= x0 or y1 <= y0:
+            return None
+        roi = full_bgr[y0:y1, x0:x1, :]
+        b, g, r = roi[:, :, 0], roi[:, :, 1], roi[:, :, 2]
+        mask = (b > 175) & (r < 95) & (g > 75) & (g < 185)
+        cnt = int(mask.sum())
+        if 120 <= cnt <= 4000:
+            ys, xs = np.where(mask)
+            return origin_x + x0 + int(xs.mean()), origin_y + y0 + int(ys.mean())
+        return None
+
     def send_prompt_safe(self, prompt: str, placeholders: list[str] | None = None) -> bool:
-        """Click input box, paste UTF-8 prompt via Ctrl+V, press Enter, and fallback-click send arrow ONLY if still unsubmitted."""
+        """Click input box twice for reliable Electron focus, paste UTF-8 via Ctrl+V, Enter, and verify submit."""
         win = find_codex_window(self.config)
         if not win:
             return False
@@ -2323,19 +2422,35 @@ class OCRBackend(BaseBackend):
             click_x = win.rect[0] + int((win.rect[2] - win.rect[0]) * rel_x)
             click_y = max(win.rect[1] + 50, win.rect[3] - off_y)
 
+        # Double-click focus sequence ensures both Chromium window & Lexical/ProseMirror editor take focus
         pyautogui.click(click_x, click_y)
-        time.sleep(0.2)
+        time.sleep(0.15)
+        pyautogui.click(click_x, click_y)
+        time.sleep(0.18)
         paste_and_submit(prompt)
 
-        # Wait briefly and check if input still has the prompt; only click send arrow if Enter did not submit
+        # Wait briefly and check if input still has the prompt; retry Enter then click blue send button if needed
         time.sleep(1.8)
         post_input_snap = self.capture_zones(win, prefer_mss=True)
         if post_input_snap and is_prompt_still_in_input(post_input_snap.input_text, prompt, placeholders):
-            win_w = win.rect[2] - win.rect[0]
-            send_x = win.rect[0] + min(win_w - 65, int(win_w * 0.88))
-            send_y = max(win.rect[1] + 60, win.rect[3] - 48)
-            pyautogui.click(send_x, send_y)
-            time.sleep(0.4)
+            pyautogui.press("enter")
+            time.sleep(0.7)
+            post_input_snap2 = self.capture_zones(win, prefer_mss=True)
+            if post_input_snap2 and is_prompt_still_in_input(post_input_snap2.input_text, prompt, placeholders):
+                btn_pt = None
+                try:
+                    m_arr, mx, my, _ = self.capture_window_image(win, prefer_mss=True)
+                    btn_pt = self._find_blue_send_button(m_arr, origin_x=mx, origin_y=my)
+                except Exception:
+                    btn_pt = None
+                if btn_pt is not None:
+                    pyautogui.click(btn_pt[0], btn_pt[1])
+                else:
+                    win_w = win.rect[2] - win.rect[0]
+                    send_x = win.rect[0] + min(win_w - 65, int(win_w * 0.88))
+                    send_y = max(win.rect[1] + 60, win.rect[3] - 48)
+                    pyautogui.click(send_x, send_y)
+                time.sleep(0.4)
         return True
 
     def analyze_target_chat_in_image(
@@ -2919,12 +3034,11 @@ class WatcherEngine:
     ) -> ZoneSnapshot | None:
         minimized = False
         try:
-            self._wake_display_if_needed(cfg, "trước khi quét OCR")
             win = find_codex_window(cfg)
             if not win:
                 return None
 
-            # Only hide GUI when actually capturing via mss (PrintWindow works offscreen with zero flicker)
+            # Try offscreen PrintWindow FIRST without waking the monitor (prevents overnight wake spam!)
             if not prefer_mss and cfg.get("ocr_use_printwindow", True) and not win.is_minimized:
                 pw_res = ocr_backend._capture_window_printwindow(win)
                 if pw_res is not None and pw_res[0].size > 0:
@@ -2934,6 +3048,18 @@ class WatcherEngine:
                     if len(snap.banner_boxes) >= 2:
                         return snap
 
+            # If PrintWindow failed during passive background polling while screen is allowed off & telemetry is on,
+            # skip waking the display just to grab mss (monitor wakes at reset-30s and during Bước A/B/C).
+            if (
+                not prefer_mss
+                and cfg.get("allow_display_off_while_waiting", True)
+                and cfg.get("enable_local_quota_telemetry", True)
+                and get_user_idle_seconds() >= 45.0
+            ):
+                return None
+
+            if prefer_mss:
+                self._wake_display_if_needed(cfg, "trước khi quét OCR")
             if cfg.get("auto_minimize_before_ocr", True) and self.before_ocr_capture:
                 self.before_ocr_capture()
                 minimized = True
@@ -3075,18 +3201,54 @@ class WatcherEngine:
                         self._sleep_interruptible(retry_interval, break_on_pause=not manual_trigger)
                         continue
 
-                locked, lock_reason = is_quota_locked(pre.banner_text, cfg)
-                if locked:
+                composer_ready = bool(
+                    ocr_backend.find_matching_boxes(pre.input_boxes or pre.banner_boxes, placeholders, exact_short=False)
+                )
+                qsnap_now = read_codex_local_quota(cfg)
+                telemetry_hard_locked = bool(
+                    qsnap_now is not None
+                    and not qsnap_now.primary_expired
+                    and qsnap_now.primary_remaining_percent <= 0.0
+                    and qsnap_now.primary_resets_at is not None
+                    and (qsnap_now.primary_resets_at - datetime.datetime.now()).total_seconds() > 15
+                )
+                if telemetry_hard_locked:
+                    rem_s = int((qsnap_now.primary_resets_at - datetime.datetime.now()).total_seconds())
                     self._log(
                         "INFO",
-                        f"[Bước A - Lần #{attempt}] {target_app} chưa mở quota ({lock_reason}), thử lại sau {retry_interval}s...",
+                        f"[Bước A - Lần #{attempt}] Telemetry báo 5h còn 0% (còn {rem_s}s tới {qsnap_now.primary_resets_at.strftime('%H:%M:%S')}), thử lại sau {retry_interval}s...",
                     )
                     self._release_display_if_allowed(cfg)
                     self._sleep_interruptible(retry_interval, break_on_pause=not manual_trigger)
                     continue
 
+                locked, lock_reason = is_quota_locked(pre.banner_text, cfg)
+                if locked:
+                    future_ocr = has_future_ocr_reset(pre.banner_text, cfg)
+                    can_probe_send = (not future_ocr) and (
+                        composer_ready
+                        or attempt >= 2
+                        or (
+                            qsnap_now is not None
+                            and (qsnap_now.primary_expired or qsnap_now.primary_remaining_percent > 0.0)
+                        )
+                    )
+                    if can_probe_send:
+                        self._log(
+                            "INFO",
+                            f"[Bước A - Lần #{attempt}] Thấy thẻ/chữ quota cũ ({lock_reason}) nhưng đã qua giờ hồi hoặc ô nhập đã mở -> tiến hành gửi thử để xác minh thật!",
+                        )
+                    else:
+                        self._log(
+                            "INFO",
+                            f"[Bước A - Lần #{attempt}] {target_app} chưa mở quota ({lock_reason}), thử lại sau {retry_interval}s...",
+                        )
+                        self._release_display_if_allowed(cfg)
+                        self._sleep_interruptible(retry_interval, break_on_pause=not manual_trigger)
+                        continue
+
                 # Bước B: Đã mở khóa -> Gửi prompt
-                self._log("INFO", f"[Bước B - Lần #{attempt}] Không còn thẻ khóa -> đang dán & gửi prompt...")
+                self._log("INFO", f"[Bước B - Lần #{attempt}] Không còn thẻ khóa chặn gửi -> đang dán & gửi prompt...")
                 if self.dry_run:
                     self._log("INFO", f"[DRY-RUN] Giả lập gửi prompt '{prompt}' thành công.")
                     self.success_count += 1
@@ -3095,9 +3257,11 @@ class WatcherEngine:
                         self.on_history_update()
                     return True
 
+                pre_activity_ts = get_codex_latest_activity_epoch(cfg)
+                send_started_ts = time.time()
                 ocr_backend.send_prompt_safe(prompt, placeholders)
 
-                # Bước C: Chờ 8-10s rồi chụp OCR lại để xác nhận thực sự đã gửi
+                # Bước C: Chờ 8-10s rồi xác nhận kép (OCR + Telemetry Codex)
                 self._log("INFO", f"[Bước C - Lần #{attempt}] Chờ {verify_wait}s để xác nhận tin nhắn đã gửi...")
                 sig = self._sleep_interruptible(verify_wait, break_on_pause=False)
                 if sig == "stop":
@@ -3114,11 +3278,27 @@ class WatcherEngine:
                     continue
 
                 vr = evaluate_send_verification(pre, post, prompt, cfg)
-                if vr.verified:
+                post_activity_ts = get_codex_latest_activity_epoch(cfg)
+                post_qsnap = read_codex_local_quota(cfg)
+                telemetry_turn_accepted = (
+                    post_activity_ts > max(pre_activity_ts, send_started_ts - 2.0)
+                    and not (
+                        post_qsnap is not None
+                        and bool(post_qsnap.rate_limit_reached_type)
+                        and post_qsnap.event_timestamp.timestamp() >= send_started_ts - 2.0
+                    )
+                )
+                verified_ok = vr.verified or (
+                    telemetry_turn_accepted
+                    and vr.input_cleared
+                    and not has_future_ocr_reset(post.banner_text, cfg)
+                )
+                if verified_ok:
                     self.success_count += 1
+                    via = "OCR" if vr.verified else "Telemetry + ô nhập trống"
                     self._log(
                         "INFO",
-                        f"[THÀNH CÔNG #{self.success_count}] Đã xác nhận gửi tiếp tục thành công (sau {attempt} lần kiểm tra)!",
+                        f"[THÀNH CÔNG #{self.success_count}] Đã xác nhận gửi tiếp tục thành công ({via}, sau {attempt} lần kiểm tra)!",
                     )
                     self.history.add_record(
                         target_app=target_app,
@@ -3278,6 +3458,18 @@ class WatcherEngine:
                     continue
 
                 notice = parse_quota_notice(snap.banner_text, cfg, resume_prompt=None) if snap else None
+                # Ignore vague untimed OCR quota hits when local Codex telemetry proves >15% quota remains
+                if (
+                    notice is not None
+                    and notice.hour is None
+                    and notice.minute is None
+                    and not notice.relative_seconds
+                    and qsnap is not None
+                    and not qsnap.primary_expired
+                    and qsnap.primary_remaining_percent > 15.0
+                    and not qsnap.rate_limit_reached_type
+                ):
+                    notice = None
                 locked_now, lock_reason_now = is_quota_locked(snap.banner_text, cfg) if snap else (False, "")
                 self._record_diagnostic(snap, win_now, notice, locked_now, lock_reason_now)
 

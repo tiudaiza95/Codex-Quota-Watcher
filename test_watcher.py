@@ -1019,6 +1019,123 @@ class RapidOCREndToEndTests(unittest.TestCase):
         self.assertIsNotNone(n2, f"Missed noisy dark modal: {snap.banner_text!r}")
         self.assertEqual((n2.hour, n2.minute), (8, 41))
 
+    def test_2026_12_30_stale_nang_cap_goi_does_not_deadlock_step_a_or_c(self) -> None:
+        logger = logging.getLogger("test_dec30")
+        stale_inline = (
+            "Ban da dat gidi han su dung. Hay nang cap goi hoac nap them credit de tiep tuc, "
+            "hoac thi lai vao 05:39\nLàm việc với Codex"
+        )
+        # Generic upsell-only text must NOT be treated as a quota lock anymore
+        self.assertFalse(cw.is_quota_locked("Nâng cấp gói", cw.DEFAULT_CONFIG)[0])
+        self.assertFalse(cw.is_quota_locked("Thêm credit", cw.DEFAULT_CONFIG)[0])
+        self.assertFalse(cw.is_quota_locked("Upgrade to continue", cw.DEFAULT_CONFIG)[0])
+
+        now = datetime.datetime(2026, 12, 30, 5, 41, 19)
+        fake_win = cw.WindowInfo(
+            hwnd=1111, pid=12828, process_name="ChatGPT.exe",
+            exe_path=r"C:\Program Files\WindowsApps\OpenAI.Codex\app\ChatGPT.exe",
+            title="ChatGPT", class_name="Chrome_WidgetWin_1",
+            rect=(0, 0, 1920, 1040), is_minimized=False,
+        )
+        q_expired = cw.CodexQuotaSnapshot(
+            source_file="rollout.jsonl", event_timestamp=now - datetime.timedelta(hours=4),
+            limit_id="codex", plan_type="plus", primary_used_percent=99.0,
+            primary_remaining_percent=100.0, primary_window_minutes=300,
+            primary_resets_at=now - datetime.timedelta(seconds=94),
+            primary_resets_epoch=int((now - datetime.timedelta(seconds=94)).timestamp()),
+            primary_expired=True, secondary_used_percent=31.0, secondary_remaining_percent=69.0,
+            secondary_window_minutes=10080, secondary_resets_at=now + datetime.timedelta(days=5),
+            secondary_resets_epoch=int((now + datetime.timedelta(days=5)).timestamp()),
+            secondary_expired=False,
+        )
+        pre_snap = cw.ZoneSnapshot(
+            banner_text=stale_inline, banner_boxes=[],
+            input_text="Làm việc với Codex", input_boxes=[],
+            chat_text="Ban da dat gidi han su dung.", chat_boxes=[],
+            chat_thumb=np.full((96, 160), 10, dtype=np.uint8),
+            capture_source="mss", window_rect=(0, 0, 1920, 1040),
+        )
+        post_snap = cw.ZoneSnapshot(
+            banner_text=stale_inline, banner_boxes=[],
+            input_text="Làm việc với Codex", input_boxes=[],
+            chat_text="Ban da dat gidi han su dung.\nĐã tiếp tục xử lý.\nĐang xử lý…", chat_boxes=[],
+            chat_thumb=np.full((96, 160), 40, dtype=np.uint8),
+            capture_source="mss", window_rect=(0, 0, 1920, 1040),
+        )
+        # Also verify evaluate_send_verification allows stale same lock when input cleared & chat changed
+        vr = cw.evaluate_send_verification(pre_snap, post_snap, cw.DEFAULT_CONFIG["resume_prompt"], cw.DEFAULT_CONFIG)
+        self.assertTrue(vr.verified, f"Expected stale-same-lock verified, got: {vr}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = dict(cw.DEFAULT_CONFIG, history_file=str(Path(tmp) / "h.json"))
+            eng = cw.WatcherEngine(cfg, logger, config_path=Path(tmp) / "c.json", dry_run=False)
+            ocr_mock = mock.MagicMock()
+            ocr_mock.find_matching_boxes.return_value = []
+            with mock.patch("codex_quota_watcher.find_codex_window", return_value=fake_win), \
+                 mock.patch("codex_quota_watcher.activate_window", return_value=True), \
+                 mock.patch("codex_quota_watcher.read_codex_local_quota", return_value=q_expired), \
+                 mock.patch("codex_quota_watcher.get_codex_latest_activity_epoch", side_effect=[100.0, 9999999999.0]), \
+                 mock.patch.object(eng, "_sleep_interruptible", return_value="timeout"), \
+                 mock.patch.object(eng, "_capture_zones_safe", side_effect=[pre_snap, post_snap]):
+                ok = eng._run_verify_until_success(ocr_mock, "05:39:45", "05:41:15", manual_trigger=False)
+            self.assertTrue(ok)
+            ocr_mock.send_prompt_safe.assert_called_once()
+
+    def test_sidebar_excluded_from_banner_zone_ocr(self) -> None:
+        backend = cw.OCRBackend(dict(cw.DEFAULT_CONFIG), logging.getLogger("test_sidebar"))
+        fp = Path(r"C:\Windows\Fonts\segoeui.ttf")
+        font = ImageFont.truetype(str(fp), 16) if fp.exists() else ImageFont.load_default()
+        img = Image.new("RGB", (1920, 1040), color=(24, 24, 27))
+        d = ImageDraw.Draw(img)
+        # Put toxic quota words strictly inside the left sidebar (x=20..320)
+        d.text((24, 700), "Hết lượt sử dụng Codex", fill=(244, 244, 245), font=font)
+        d.text((24, 760), "Đặt lại vào 23:59", fill=(244, 244, 245), font=font)
+        # Clean main pane (x >= 420)
+        d.rounded_rectangle([460, 915, 1500, 1005], radius=16, fill=(39, 39, 42))
+        d.text((485, 942), "Làm việc với Codex", fill=(160, 160, 170), font=font)
+
+        snap = backend.analyze_zones_from_image(np.array(img)[:, :, ::-1].copy())
+        self.assertIsNone(cw.parse_quota_notice(snap.banner_text, cw.DEFAULT_CONFIG))
+        self.assertFalse(cw.is_quota_locked(snap.banner_text, cw.DEFAULT_CONFIG)[0])
+
+    def test_printwindow_capture_does_not_wake_display(self) -> None:
+        logger = logging.getLogger("test_no_wake")
+        fake_win = cw.WindowInfo(
+            hwnd=2222, pid=12828, process_name="ChatGPT.exe",
+            exe_path=r"C:\Program Files\WindowsApps\OpenAI.Codex\app\ChatGPT.exe",
+            title="ChatGPT", class_name="Chrome_WidgetWin_1",
+            rect=(0, 0, 1280, 800), is_minimized=False,
+        )
+        fake_img = np.zeros((800, 1280, 3), dtype=np.uint8)
+        fake_snap = cw.ZoneSnapshot(
+            banner_text="a\nb",
+            banner_boxes=[
+                cw.OCRBox("a", "a", "a", 0.9, 500, 700, 690),
+                cw.OCRBox("b", "b", "b", 0.9, 500, 740, 730),
+            ],
+            input_text="b", input_boxes=[], chat_text="", chat_boxes=[],
+            chat_thumb=np.zeros((96, 160), dtype=np.uint8), capture_source="PrintWindow",
+            window_rect=(0, 0, 1280, 800),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = dict(cw.DEFAULT_CONFIG, history_file=str(Path(tmp) / "h.json"))
+            eng = cw.WatcherEngine(cfg, logger, config_path=Path(tmp) / "c.json")
+            ocr_mock = mock.MagicMock()
+            ocr_mock._capture_window_printwindow.return_value = (fake_img, 0, 0)
+            ocr_mock.analyze_zones_from_image.return_value = fake_snap
+            with mock.patch("codex_quota_watcher.find_codex_window", return_value=fake_win), \
+                 mock.patch.object(eng, "_wake_display_if_needed") as mk_wake:
+                snap = eng._capture_zones_safe(ocr_mock, cfg, prefer_mss=False)
+            self.assertIsNotNone(snap)
+            mk_wake.assert_not_called()
+
+    def test_has_future_ocr_reset_distinguishes_past_vs_future(self) -> None:
+        now = datetime.datetime(2026, 12, 30, 5, 41, 0)
+        self.assertFalse(cw.has_future_ocr_reset("Bạn đã đạt giới hạn sử dụng, đặt lại vào 05:39", cw.DEFAULT_CONFIG, now=now))
+        self.assertTrue(cw.has_future_ocr_reset("Bạn đã đạt giới hạn sử dụng, đặt lại vào 06:30", cw.DEFAULT_CONFIG, now=now))
+        self.assertTrue(cw.has_future_ocr_reset("Đặt lại sau 2 giờ 15 phút", cw.DEFAULT_CONFIG, now=now))
+        self.assertFalse(cw.has_future_ocr_reset("Làm việc với Codex", cw.DEFAULT_CONFIG, now=now))
+
 
 if __name__ == "__main__":
     unittest.main()
