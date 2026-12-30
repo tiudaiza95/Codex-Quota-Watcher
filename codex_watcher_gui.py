@@ -161,6 +161,7 @@ STATUS_META: dict[str, tuple[str, str]] = {
     "WATCHING": (IOS_GREEN, "Đang canh"),
     "COUNTDOWN": (IOS_BLUE, "Đếm ngược"),
     "SLEEPING": (IOS_CYAN, "Ngủ S3"),
+    "CLI_RUNNING": (IOS_CYAN, "CLI đang chạy"),
     "BUFFER": (IOS_AMBER, "Đệm an toàn"),
     "UNLOCKING": (IOS_AMBER, "Chờ mở khóa"),
     "PAUSED": (IOS_SUB, "Tạm dừng"),
@@ -760,9 +761,9 @@ class CodexWatcherApp(ctk.CTk):
 
         ctk.CTkButton(
             rec_hdr,
-            text="Kiểm tra 7/7",
+            text="Kiểm tra",
             height=24,
-            width=82,
+            width=74,
             corner_radius=12,
             fg_color="#122B20",
             hover_color="#1A3E2E",
@@ -839,8 +840,17 @@ class CodexWatcherApp(ctk.CTk):
             font=self._font(13),
         )
         self.target_chat_entry.pack(fill="x", padx=14, pady=(0, 6))
-        self.target_chat_entry.bind("<FocusOut>", lambda _e: self._save_config_from_widgets())
-        self.target_chat_entry.bind("<Return>", lambda _e: self._save_config_from_widgets())
+        self.target_chat_entry.bind("<FocusOut>", lambda _e: self._on_target_chat_typed())
+        self.target_chat_entry.bind("<Return>", lambda _e: self._on_target_chat_typed())
+
+        self.target_thread_lbl = ctk.CTkLabel(
+            chat_card,
+            text="Thread ID: Tự động chọn theo đoạn chat mở / gần nhất",
+            font=self._font(10),
+            text_color=IOS_CYAN,
+            anchor="w",
+        )
+        self.target_thread_lbl.pack(fill="x", padx=14, pady=(0, 4))
 
         # Quick-pick recent threads from ~/.codex/state_5.sqlite
         quick_hdr = ctk.CTkFrame(chat_card, fg_color="transparent")
@@ -1217,7 +1227,43 @@ class CodexWatcherApp(ctk.CTk):
         self.local_telemetry_var = ctk.BooleanVar(value=True)
         self.auto_retry_app_lock_var = ctk.BooleanVar(value=True)
         self.auto_close_dup_var = ctk.BooleanVar(value=True)
+        self.close_desktop_for_cli_var = ctk.BooleanVar(value=False)
+        self.cli_full_access_var = ctk.BooleanVar(value=True)
         self._add_ios_switch_row(c_tel, "Đọc % hạn mức trực tiếp từ Codex", self.local_telemetry_var, add_sep=True)
+
+        ctk.CTkLabel(
+            c_tel,
+            text="Phương thức gửi lệnh (Codex)",
+            font=self._font(12),
+            text_color=IOS_TEXT_SOFT,
+        ).pack(anchor="w", padx=14, pady=(8, 4))
+        self.send_method_seg = ctk.CTkSegmentedButton(
+            c_tel,
+            values=["Tự động", "Chỉ CLI", "Chỉ GUI"],
+            selected_color=IOS_BLUE,
+            selected_hover_color=IOS_BLUE_HOVER,
+            unselected_color=IOS_INSET,
+            unselected_hover_color=IOS_ELEVATED,
+            fg_color=IOS_INSET,
+            text_color=IOS_TEXT,
+            corner_radius=10,
+            height=30,
+            font=self._font(11, "bold"),
+            command=lambda _v: self._save_config_from_widgets(),
+        )
+        self.send_method_seg.pack(fill="x", padx=14, pady=(0, 4))
+        self.send_method_seg.set("Tự động")
+        ctk.CTkLabel(
+            c_tel,
+            text="Tự động: ưu tiên Zero-UI CLI (codex.exe) khi không khóa; đang mở Desktop sẽ fallback GUI.",
+            font=self._font(10),
+            text_color=IOS_MUTED,
+            wraplength=330,
+            justify="left",
+        ).pack(anchor="w", padx=14, pady=(0, 8))
+        ctk.CTkFrame(c_tel, fg_color=IOS_SEP, height=1).pack(fill="x", padx=14)
+        self._add_ios_switch_row(c_tel, "Đóng Codex Desktop để chạy CLI ngầm", self.close_desktop_for_cli_var, add_sep=True)
+        self._add_ios_switch_row(c_tel, "Giữ quyền Toàn quyền khi chạy CLI", self.cli_full_access_var, add_sep=True)
 
         ctk.CTkLabel(
             c_tel,
@@ -1428,6 +1474,11 @@ class CodexWatcherApp(ctk.CTk):
 
         self.tray_var.set(bool(c.get("minimize_to_tray", True)))
         self.local_telemetry_var.set(bool(c.get("enable_local_quota_telemetry", True)))
+        sm = str(c.get("send_method", "auto")).strip().lower()
+        sm_rev = {"auto": "Tự động", "cli_only": "Chỉ CLI", "gui_only": "Chỉ GUI"}
+        self.send_method_seg.set(sm_rev.get(sm, "Tự động"))
+        self.close_desktop_for_cli_var.set(bool(c.get("close_codex_desktop_for_cli", False)))
+        self.cli_full_access_var.set(bool(c.get("cli_inherit_full_access", True)))
         self.auto_retry_app_lock_var.set(bool(c.get("auto_click_retry_on_app_lock", True)))
         self.auto_close_dup_var.set(bool(c.get("auto_close_duplicate_codex_on_lock", True)))
         thr_val = int(round(float(c.get("low_quota_threshold_percent", 5))))
@@ -1455,10 +1506,15 @@ class CodexWatcherApp(ctk.CTk):
         self._update_target_labels()
         self._update_counter_label(self.engine.success_count)
 
-    def _pick_target_chat(self, name: str) -> None:
+    def _on_target_chat_typed(self) -> None:
+        self.config_data["target_thread_id"] = ""
+        self._save_config_from_widgets()
+
+    def _pick_target_chat(self, name: str, thread_id: str = "") -> None:
         self.target_chat_entry.delete(0, "end")
         if name:
             self.target_chat_entry.insert(0, name)
+        self.config_data["target_thread_id"] = (thread_id or "").strip()
         self._save_config_from_widgets()
         if not self.smoke_test:
             self._show_toast("Đã ghim đoạn chat ✓" if name else "Đã chuyển về chat đang mở", IOS_BLUE)
@@ -1477,10 +1533,12 @@ class CodexWatcherApp(ctk.CTk):
             return
         for th in threads:
             lbl = th["label"]
-            short = lbl if len(lbl) <= 34 else (lbl[:31] + "...")
+            tid = str(th.get("id") or "")
+            lock_tag = "[Mở] " if th.get("is_locked") else ""
+            short = lbl if len(lbl) <= 30 else (lbl[:27] + "...")
             ctk.CTkButton(
                 self.recent_threads_frame,
-                text=f"{short}  ({th['updated_str']})",
+                text=f"{lock_tag}{short}  ({th['updated_str']})",
                 height=26,
                 corner_radius=10,
                 fg_color=IOS_INSET,
@@ -1488,7 +1546,7 @@ class CodexWatcherApp(ctk.CTk):
                 text_color=IOS_TEXT_SOFT,
                 font=self._font(10),
                 anchor="w",
-                command=lambda n=lbl: self._pick_target_chat(n),
+                command=lambda n=lbl, t=tid: self._pick_target_chat(n, t),
             ).pack(fill="x", pady=2)
 
     def _open_preflight_dialog(self) -> None:
@@ -1505,7 +1563,7 @@ class CodexWatcherApp(ctk.CTk):
         hdr = ctk.CTkFrame(win, fg_color="transparent")
         hdr.pack(fill="x", padx=16, pady=(14, 6))
         ctk.CTkLabel(hdr, text="Kiểm tra trước khi treo máy", font=self._font(18, "bold"), text_color=IOS_TEXT).pack(anchor="w")
-        score_lbl = ctk.CTkLabel(hdr, text="Đang kiểm tra 7 tiêu chí...", font=self._font(12, "bold"), text_color=IOS_BLUE)
+        score_lbl = ctk.CTkLabel(hdr, text="Đang kiểm tra 8 tiêu chí...", font=self._font(12, "bold"), text_color=IOS_BLUE)
         score_lbl.pack(anchor="w", pady=(2, 0))
 
         body = ctk.CTkScrollableFrame(win, fg_color=IOS_BG, corner_radius=0)
@@ -1550,7 +1608,7 @@ class CodexWatcherApp(ctk.CTk):
                 ).pack(fill="x")
 
         def _run_async() -> None:
-            score_lbl.configure(text="Đang kiểm tra 7 tiêu chí...", text_color=IOS_BLUE)
+            score_lbl.configure(text="Đang kiểm tra 8 tiêu chí...", text_color=IOS_BLUE)
             def _bg() -> None:
                 res = cw.run_preflight_check(self.config_data)
                 try:
@@ -1641,6 +1699,10 @@ class CodexWatcherApp(ctk.CTk):
         c["verify_wait_seconds"] = self._parse_int(self.verify_wait_entry, 9, 3)
         c["minimize_to_tray"] = bool(self.tray_var.get())
         c["enable_local_quota_telemetry"] = bool(self.local_telemetry_var.get())
+        sm_map = {"Tự động": "auto", "Chỉ CLI": "cli_only", "Chỉ GUI": "gui_only"}
+        c["send_method"] = sm_map.get(self.send_method_seg.get(), "auto")
+        c["close_codex_desktop_for_cli"] = bool(self.close_desktop_for_cli_var.get())
+        c["cli_inherit_full_access"] = bool(self.cli_full_access_var.get())
         c["auto_click_retry_on_app_lock"] = bool(self.auto_retry_app_lock_var.get())
         c["auto_close_duplicate_codex_on_lock"] = bool(self.auto_close_dup_var.get())
         thr_map = {"Tắt (0%)": 0, "5%": 5, "10%": 10, "15%": 15}
@@ -1681,6 +1743,20 @@ class CodexWatcherApp(ctk.CTk):
     def _update_target_labels(self) -> None:
         app = str(self.config_data.get("target_app") or "Codex")
         chat = str(self.config_data.get("target_chat_name") or "").strip()
+        tid = str(self.config_data.get("target_thread_id") or "").strip()
+        sm = str(self.config_data.get("send_method") or "auto").strip().lower()
+        if app.lower() == "codex":
+            pill_map = {"auto": "CLI → GUI", "cli_only": "Zero-UI CLI", "gui_only": "Telemetry + OCR"}
+            self.mode_pill.configure(text=pill_map.get(sm, "CLI → GUI"))
+        else:
+            self.mode_pill.configure(text="OCR")
+        if hasattr(self, "target_thread_lbl"):
+            if tid:
+                self.target_thread_lbl.configure(text=f"Thread ID: {tid}")
+            elif chat:
+                self.target_thread_lbl.configure(text="Thread ID: Tự khớp theo tên đoạn chat đã ghim")
+            else:
+                self.target_thread_lbl.configure(text="Thread ID: Tự động chọn theo đoạn chat mở / gần nhất")
         if chat:
             short_chat = chat if len(chat) <= 22 else (chat[:19] + "...")
             self.target_badge.configure(text=f"Mục tiêu: {app} • Chat: {short_chat}")
@@ -1949,6 +2025,10 @@ class CodexWatcherApp(ctk.CTk):
             self.countdown_label.configure(text="NGỦ S3", text_color=IOS_CYAN)
             self.countdown_progress.configure(progress_color=IOS_CYAN)
             self.countdown_progress.set(0.35)
+        elif self._status_code == "CLI_RUNNING":
+            self.countdown_label.configure(text="CLI CHẠY", text_color=IOS_CYAN)
+            self.countdown_progress.configure(progress_color=IOS_CYAN)
+            self.countdown_progress.set(0.75)
         elif self._status_code == "UNLOCKING":
             self.countdown_label.configure(text="CHỜ MỞ", text_color=IOS_AMBER)
             self.countdown_progress.configure(progress_color=IOS_AMBER)

@@ -1317,7 +1317,7 @@ class RapidOCREndToEndTests(unittest.TestCase):
 
             with mock.patch("codex_quota_watcher.check_internet_connection", return_value=True):
                 checks = cw.run_preflight_check(cfg)
-            self.assertEqual(len(checks), 7)
+            self.assertEqual(len(checks), 8)
             for item in checks:
                 self.assertIn(item["level"], ("ok", "warn", "fail"))
                 self.assertTrue(item["name"])
@@ -1409,6 +1409,240 @@ class RapidOCREndToEndTests(unittest.TestCase):
         with mock.patch("codex_quota_watcher.psutil.process_iter", return_value=fake_list):
             found = cw.find_codex_processes(["ChatGPT.exe", "Codex.exe"])
         self.assertEqual([p["pid"] for p in found], [12828])
+
+    def test_discover_codex_cli_executable_and_override(self) -> None:
+        import os
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old_dir = root / "OpenAI" / "Codex" / "bin" / "oldhash"
+            new_dir = root / "OpenAI" / "Codex" / "bin" / "newhash"
+            old_dir.mkdir(parents=True)
+            new_dir.mkdir(parents=True)
+            old_exe = old_dir / "codex.exe"
+            new_exe = new_dir / "codex.exe"
+            old_exe.write_text("old", encoding="utf-8")
+            new_exe.write_text("new", encoding="utf-8")
+            os.utime(old_exe, (1000, 1000))
+            os.utime(new_exe, (2000, 2000))
+
+            with mock.patch.dict(os.environ, {"LOCALAPPDATA": str(root)}), \
+                 mock.patch("codex_quota_watcher.psutil.process_iter", return_value=[]), \
+                 mock.patch("codex_quota_watcher.shutil.which", return_value=None):
+                picked = cw.discover_codex_cli_executable(dict(cw.DEFAULT_CONFIG, codex_cli_path=""))
+            self.assertEqual(picked, str(new_exe))
+
+            # Explicit override wins
+            picked_ov = cw.discover_codex_cli_executable(dict(cw.DEFAULT_CONFIG, codex_cli_path=str(old_exe)))
+            self.assertEqual(picked_ov, str(old_exe))
+
+    def test_is_thread_writer_locked_win32_sharing_violation(self) -> None:
+        import ctypes
+
+        with tempfile.TemporaryDirectory() as tmp:
+            codex_dir = Path(tmp) / ".codex"
+            lock_dir = codex_dir / "thread-writer-locks"
+            lock_dir.mkdir(parents=True)
+            tid = "11111111-2222-3333-4444-555555555555"
+            lock_path = lock_dir / f"{tid}.lock"
+            lock_path.write_text("", encoding="utf-8")
+
+            # Unlocked initially
+            self.assertFalse(cw.is_thread_writer_locked(codex_dir, tid))
+
+            # Acquire exclusive Win32 handle (dwShareMode=0)
+            k32 = ctypes.windll.kernel32
+            k32.CreateFileW.restype = ctypes.c_void_p
+            h = k32.CreateFileW(str(lock_path), 0x80000000, 0, None, 3, 0, None)
+            self.assertNotEqual(h, ctypes.c_void_p(-1).value)
+            try:
+                self.assertTrue(cw.is_thread_writer_locked(codex_dir, tid))
+                self.assertEqual(cw.get_actively_locked_thread_ids(codex_dir), [tid])
+            finally:
+                k32.CloseHandle(ctypes.c_void_p(h))
+
+            # Released after handle closes
+            self.assertFalse(cw.is_thread_writer_locked(codex_dir, tid))
+
+    def test_resolve_target_codex_thread_priority(self) -> None:
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            codex_dir = Path(tmp) / ".codex"
+            codex_dir.mkdir(parents=True)
+            db = codex_dir / "state_5.sqlite"
+            con = sqlite3.connect(str(db))
+            con.execute(
+                "CREATE TABLE threads (id TEXT, name TEXT, title TEXT, first_user_message TEXT, "
+                "source TEXT, archived INTEGER, updated_at INTEGER, cwd TEXT, approval_mode TEXT, sandbox_policy TEXT)"
+            )
+            con.execute(
+                "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ("uuid-1", "Alpha Project", "", "", "vscode", 0, 1798600200, r"C:\a", "never", '{"type":"disabled"}'),
+            )
+            con.execute(
+                "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ("uuid-2", "Beta Quiz App", "", "", "vscode", 0, 1798600100, r"C:\b", "on-request", '{"type":"workspace-write"}'),
+            )
+            con.commit()
+            con.close()
+
+            base = dict(cw.DEFAULT_CONFIG, codex_state_dir=str(codex_dir))
+            # 1. Exact UUID wins even if name differs
+            th_id = cw.resolve_target_codex_thread(dict(base, target_thread_id="uuid-2", target_chat_name="Alpha"))
+            self.assertEqual(th_id["id"], "uuid-2")
+            # 2. Target name match
+            th_name = cw.resolve_target_codex_thread(dict(base, target_chat_name="Beta Quiz"))
+            self.assertEqual(th_name["id"], "uuid-2")
+            # 3. Unknown target name returns None (never pick wrong thread!)
+            self.assertIsNone(cw.resolve_target_codex_thread(dict(base, target_chat_name="Khong ton tai 999")))
+            # 4. Empty target prefers actively locked thread
+            with mock.patch("codex_quota_watcher.get_actively_locked_thread_ids", return_value=["uuid-2"]):
+                th_lock = cw.resolve_target_codex_thread(base)
+            self.assertEqual(th_lock["id"], "uuid-2")
+            # 5. Otherwise fallback to newest thread
+            with mock.patch("codex_quota_watcher.get_actively_locked_thread_ids", return_value=[]):
+                th_new = cw.resolve_target_codex_thread(base)
+            self.assertEqual(th_new["id"], "uuid-1")
+
+    def test_build_codex_cli_command_and_real_subprocess_streaming(self) -> None:
+        th_full = {"id": "tid-full", "approval_mode": "never", "sandbox_policy": '{"type":"disabled"}', "cwd": ""}
+        th_safe = {"id": "tid-safe", "approval_mode": "on-request", "sandbox_policy": '{"type":"workspace-write"}', "cwd": ""}
+        cmd_full = cw.build_codex_cli_resume_command("codex.exe", th_full, cw.DEFAULT_CONFIG)
+        self.assertIn("--dangerously-bypass-approvals-and-sandbox", cmd_full)
+        self.assertEqual(cmd_full[-2:], ["tid-full", "-"])
+        cmd_safe = cw.build_codex_cli_resume_command("codex.exe", th_safe, cw.DEFAULT_CONFIG)
+        self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", cmd_safe)
+        self.assertEqual(cmd_safe[-2:], ["tid-safe", "-"])
+
+        logger = logging.getLogger("test_cli_sub")
+        ev = cw.threading.Event()
+        long_utf8 = "Tiếp tục hoàn thành phần việc tiếng Việt đang dang dở. " * 30  # >1500 chars
+
+        def run_fake(script: str) -> cw.CodexCLIRunResult:
+            with mock.patch("codex_quota_watcher.build_codex_cli_resume_command", return_value=[sys.executable, "-c", script]):
+                return cw.start_codex_cli_resume(sys.executable, th_full, long_utf8, cw.DEFAULT_CONFIG, logger, ev, startup_timeout=8.0)
+
+        # Case 1: turn.started -> confirmed started (reads full UTF-8 stdin without blocking)
+        res_ok = run_fake(
+            "import sys, json, time; data = sys.stdin.buffer.read().decode('utf-8'); "
+            "assert len(data) > 1000; "
+            "print(json.dumps({'type': 'turn.started'}), flush=True); "
+            "time.sleep(0.4)"
+        )
+        self.assertEqual(res_ok.status, "started")
+        if res_ok.process is not None:
+            res_ok.process.wait(timeout=5)
+
+        # Case 2: quota limit JSON error
+        res_q = run_fake(
+            "import sys, json; sys.stdin.buffer.read(); "
+            "print(json.dumps({'type': 'error', 'message': 'Rate limit exceeded, try again at 18:00'}), flush=True); "
+            "sys.exit(1)"
+        )
+        self.assertEqual(res_q.status, "quota_locked")
+
+        # Case 3: writer lock stderr error
+        res_wl = run_fake(
+            "import sys; sys.stdin.buffer.read(); "
+            "print('Error: thread is already open in another app (writer lock)', file=sys.stderr, flush=True); "
+            "sys.exit(1)"
+        )
+        self.assertEqual(res_wl.status, "writer_locked")
+
+    def test_engine_auto_mode_uses_cli_when_unlocked_and_falls_back_to_gui_when_locked(self) -> None:
+        logger = logging.getLogger("test_cli_auto")
+        fake_thread = {
+            "id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            "label": "Main Work",
+            "cwd": "",
+            "approval_mode": "never",
+            "sandbox_policy": '{"type":"disabled"}',
+            "is_locked": False,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = dict(
+                cw.DEFAULT_CONFIG,
+                history_file=str(Path(tmp) / "h.json"),
+                send_method="auto",
+                close_codex_desktop_for_cli=False,
+                check_internet_before_send=False,
+            )
+            eng = cw.WatcherEngine(cfg, logger, config_path=Path(tmp) / "c.json", dry_run=False)
+            ocr_mock = mock.MagicMock()
+
+            # (a) Unlocked -> CLI runs and succeeds WITHOUT ever waking display or touching OCR/GUI
+            cli_ok = cw.CodexCLIRunResult("completed", "Done!", process=None, thread_id=fake_thread["id"])
+            with mock.patch("codex_quota_watcher.read_codex_local_quota", return_value=None), \
+                 mock.patch("codex_quota_watcher.discover_codex_cli_executable", return_value="codex.exe"), \
+                 mock.patch("codex_quota_watcher.resolve_target_codex_thread", return_value=fake_thread), \
+                 mock.patch("codex_quota_watcher.is_thread_writer_locked", return_value=False), \
+                 mock.patch("codex_quota_watcher.start_codex_cli_resume", return_value=cli_ok) as mk_cli, \
+                 mock.patch.object(eng, "_wake_display_if_needed") as mk_wake, \
+                 mock.patch("codex_quota_watcher.find_codex_window") as mk_win:
+                ok = eng._run_verify_until_success(ocr_mock, "16:53:00", "16:54:30")
+            self.assertTrue(ok)
+            mk_cli.assert_called_once()
+            mk_wake.assert_not_called()
+            mk_win.assert_not_called()
+
+            # (b) Locked + close_codex_desktop_for_cli=False -> auto falls back to GUI flow
+            eng2 = cw.WatcherEngine(cfg, logger, config_path=Path(tmp) / "c.json", dry_run=True)
+            fake_win = cw.WindowInfo(
+                hwnd=111, pid=222, process_name="ChatGPT.exe", exe_path="ChatGPT.exe",
+                title="ChatGPT", class_name="Chrome_WidgetWin_1", rect=(0, 0, 1200, 800), is_minimized=False,
+            )
+            clean_snap = cw.ZoneSnapshot(
+                banner_text="Làm việc với Codex", banner_boxes=[], input_text="Làm việc với Codex",
+                input_boxes=[], chat_text="Hi", chat_boxes=[], chat_thumb=np.zeros((96, 160), dtype=np.uint8),
+            )
+            with mock.patch("codex_quota_watcher.read_codex_local_quota", return_value=None), \
+                 mock.patch("codex_quota_watcher.discover_codex_cli_executable", return_value="codex.exe"), \
+                 mock.patch("codex_quota_watcher.resolve_target_codex_thread", return_value=fake_thread), \
+                 mock.patch("codex_quota_watcher.is_thread_writer_locked", return_value=True), \
+                 mock.patch("codex_quota_watcher.find_codex_window", return_value=fake_win), \
+                 mock.patch("codex_quota_watcher.activate_window", return_value=True), \
+                 mock.patch.object(eng2, "_capture_zones_safe", return_value=clean_snap), \
+                 mock.patch.object(eng2, "_wake_display_if_needed"):
+                ok2 = eng2._run_verify_until_success(ocr_mock, "16:53:00", "16:54:30")
+            self.assertTrue(ok2)
+            self.assertEqual(eng2.history.get_all_records()[-1]["status"], "DRY-RUN")
+
+    def test_gui_phase2_cli_controls_and_thread_pin_save(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.json"
+            cfg = dict(cw.DEFAULT_CONFIG)
+            cfg["history_file"] = str(Path(tmp) / "history.json")
+            cfg["log_file"] = ""
+            cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            app = cgui.CodexWatcherApp(
+                config_path=cfg_path,
+                start_engine=False,
+                start_tray=False,
+                smoke_test=True,
+            )
+            try:
+                self.assertEqual(app.send_method_seg.get(), "Tự động")
+                self.assertFalse(app.close_desktop_for_cli_var.get())
+                self.assertTrue(app.cli_full_access_var.get())
+                self.assertEqual(app.mode_pill.cget("text"), "CLI → GUI")
+
+                app.send_method_seg.set("Chỉ CLI")
+                app.close_desktop_for_cli_var.set(True)
+                app.cli_full_access_var.set(False)
+                app._pick_target_chat("TVU Quiz", "uuid-1234-5678")
+
+                saved = json.loads(cfg_path.read_text(encoding="utf-8"))
+                self.assertEqual(saved["send_method"], "cli_only")
+                self.assertTrue(saved["close_codex_desktop_for_cli"])
+                self.assertFalse(saved["cli_inherit_full_access"])
+                self.assertEqual(saved["target_chat_name"], "TVU Quiz")
+                self.assertEqual(saved["target_thread_id"], "uuid-1234-5678")
+                self.assertEqual(app.mode_pill.cget("text"), "Zero-UI CLI")
+                self.assertIn("uuid-1234-5678", app.target_thread_lbl.cget("text"))
+            finally:
+                app.quit_app()
 
 
 if __name__ == "__main__":

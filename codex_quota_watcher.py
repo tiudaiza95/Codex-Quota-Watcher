@@ -13,6 +13,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 import sqlite3
 import subprocess
@@ -48,6 +49,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "target_app": "Codex",
     "custom_window_title": "",
     "target_chat_name": "",
+    "target_thread_id": "",
+    "send_method": "auto",
+    "codex_cli_path": "",
+    "close_codex_desktop_for_cli": False,
+    "cli_inherit_full_access": True,
     "ocr_sidebar_width_ratio": 0.28,
     "poll_interval_seconds": 15,
     "buffer_seconds": 90,
@@ -1328,6 +1334,89 @@ def _clean_thread_label(name: str, title: str, first_msg: str, cwd: str) -> str:
     return cand
 
 
+def discover_codex_cli_executable(config: dict[str, Any]) -> str | None:
+    """Locate codex.exe CLI binary (config override -> running proc -> AppData newest -> PATH)."""
+    override = str(config.get("codex_cli_path") or "").strip()
+    if override and Path(override).exists():
+        return override
+
+    try:
+        for proc in psutil.process_iter(["name", "exe"]):
+            name = (proc.info.get("name") or "").lower()
+            exe = proc.info.get("exe") or ""
+            if name == "codex.exe" and exe and Path(exe).exists():
+                return exe
+    except Exception:
+        pass
+
+    local_app = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local")))
+    bin_root = local_app / "OpenAI" / "Codex" / "bin"
+    if bin_root.exists():
+        try:
+            cands = list(bin_root.glob("*/codex.exe"))
+            cands.sort(key=lambda p: p.stat().st_mtime if p.exists() else 0.0, reverse=True)
+            for c in cands:
+                if c.is_file():
+                    return str(c)
+        except OSError:
+            pass
+
+    for cmd_name in ("codex.exe", "codex"):
+        found = shutil.which(cmd_name)
+        if found:
+            return found
+    return None
+
+
+def is_thread_writer_locked(codex_dir: Path, thread_id: str) -> bool:
+    """Return True if ~/.codex/thread-writer-locks/<thread_id>.lock is held exclusively."""
+    tid = (thread_id or "").strip()
+    if not tid:
+        return False
+    lock_file = codex_dir / "thread-writer-locks" / f"{tid}.lock"
+    if not lock_file.exists():
+        return False
+    GENERIC_READ = 0x80000000
+    OPEN_EXISTING = 3
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+    try:
+        old_restype = getattr(kernel32.CreateFileW, "restype", None)
+        kernel32.CreateFileW.restype = ctypes.c_void_p
+        h = kernel32.CreateFileW(str(lock_file), GENERIC_READ, 0, None, OPEN_EXISTING, 0, None)
+        if old_restype is not None:
+            pass
+        if h == INVALID_HANDLE_VALUE or h is None:
+            err = int(kernel32.GetLastError())
+            return err in (32, 33)
+        kernel32.CloseHandle(ctypes.c_void_p(h))
+        return False
+    except Exception:
+        return False
+
+
+def get_actively_locked_thread_ids(codex_dir: Path) -> list[str]:
+    """Return UUID stems of thread-writer-locks currently held exclusively by Codex Desktop."""
+    lock_dir = codex_dir / "thread-writer-locks"
+    if not lock_dir.exists():
+        return []
+    try:
+        files = sorted(
+            lock_dir.glob("*.lock"),
+            key=lambda p: p.stat().st_mtime if p.exists() else 0.0,
+            reverse=True,
+        )
+    except OSError:
+        return []
+    out: list[str] = []
+    for lf in files:
+        if lf.name.startswith("."):
+            continue
+        tid = lf.stem
+        if is_thread_writer_locked(codex_dir, tid):
+            out.append(tid)
+    return out
+
+
 def list_recent_codex_threads(config: dict[str, Any], limit: int = 6) -> list[dict[str, Any]]:
     """Read recent non-archived, non-subagent Codex threads from state_5.sqlite (read-only)."""
     override = str(config.get("codex_state_dir") or "").strip()
@@ -1354,12 +1443,14 @@ def list_recent_codex_threads(config: dict[str, Any], limit: int = 6) -> list[di
         where_sql = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
         sql = (
             f"SELECT id, {col_expr('name')}, {col_expr('title')}, "
-            f"{col_expr('first_user_message')}, updated_at, {col_expr('cwd')} "
+            f"{col_expr('first_user_message')}, updated_at, {col_expr('cwd')}, "
+            f"{col_expr('approval_mode')}, {col_expr('sandbox_policy')} "
             f"FROM threads {where_sql} ORDER BY updated_at DESC LIMIT ?"
         )
         rows = con.execute(sql, (max(1, int(limit)),)).fetchall()
         results: list[dict[str, Any]] = []
-        for tid, name, title, first_msg, updated_at, cwd in rows:
+        for tid, name, title, first_msg, updated_at, cwd, app_mode, sb_policy in rows:
+            tid_s = str(tid)
             label = _clean_thread_label(str(name), str(title), str(first_msg), str(cwd))
             try:
                 uval = float(updated_at or 0)
@@ -1370,10 +1461,15 @@ def list_recent_codex_threads(config: dict[str, Any], limit: int = 6) -> list[di
                 ustr = "—"
             results.append(
                 {
-                    "id": str(tid),
-                    "label": label or str(tid)[:8],
+                    "id": tid_s,
+                    "label": label or tid_s[:8],
                     "updated_str": ustr,
                     "cwd": str(cwd).replace("\\\\?\\", ""),
+                    "approval_mode": str(app_mode or ""),
+                    "sandbox_policy": str(sb_policy or ""),
+                    "is_locked": is_thread_writer_locked(codex_dir, tid_s),
+                    "raw_title": str(title or ""),
+                    "raw_name": str(name or ""),
                 }
             )
         return results
@@ -1385,6 +1481,305 @@ def list_recent_codex_threads(config: dict[str, Any], limit: int = 6) -> list[di
                 con.close()
             except Exception:
                 pass
+
+
+def resolve_target_codex_thread(config: dict[str, Any]) -> dict[str, Any] | None:
+    """Resolve the target Codex thread dict: UUID -> chat name -> actively locked -> most recent."""
+    override = str(config.get("codex_state_dir") or "").strip()
+    codex_dir = Path(override) if override else (Path.home() / ".codex")
+    threads = list_recent_codex_threads(config, limit=30)
+    if not threads:
+        return None
+
+    target_tid = str(config.get("target_thread_id") or "").strip()
+    if target_tid:
+        for th in threads:
+            if th["id"] == target_tid:
+                return th
+
+    target_name = str(config.get("target_chat_name") or "").strip()
+    if target_name:
+        norm_t = normalize_text(target_name)
+        scored: list[tuple[float, dict[str, Any]]] = []
+        for th in threads:
+            best = 0.0
+            for field in (th.get("label", ""), th.get("raw_name", ""), th.get("raw_title", "")):
+                nf = normalize_text(str(field))
+                if not nf:
+                    continue
+                if norm_t in nf or (len(nf) >= 6 and nf in norm_t):
+                    best = max(best, 0.98)
+                else:
+                    r = difflib.SequenceMatcher(None, norm_t, nf).ratio()
+                    best = max(best, r)
+            if best >= 0.72:
+                scored.append((best, th))
+        if scored:
+            scored.sort(key=lambda item: item[0], reverse=True)
+            return scored[0][1]
+        return None
+
+    locked_ids = get_actively_locked_thread_ids(codex_dir)
+    if locked_ids:
+        locked_set = set(locked_ids)
+        for lid in locked_ids:
+            for th in threads:
+                if th["id"] == lid and th["id"] in locked_set:
+                    return th
+
+    return threads[0]
+
+
+@dataclass
+class CodexCLIRunResult:
+    status: str  # started | completed | quota_locked | writer_locked | error
+    detail: str
+    process: subprocess.Popen | None = None
+    thread_id: str = ""
+    last_message: str = ""
+
+
+def build_codex_cli_resume_command(cli_exe: str, thread: dict[str, Any], config: dict[str, Any]) -> list[str]:
+    """Build `codex exec resume` command reading UTF-8 prompt from stdin."""
+    cmd = [cli_exe, "exec", "resume", "--skip-git-repo-check", "--json"]
+    if (
+        config.get("cli_inherit_full_access", True)
+        and str(thread.get("approval_mode") or "").strip().lower() == "never"
+        and "disabled" in str(thread.get("sandbox_policy") or "").strip().lower()
+    ):
+        cmd.append("--dangerously-bypass-approvals-and-sandbox")
+    cmd.extend([str(thread["id"]), "-"])
+    return cmd
+
+
+def classify_cli_error_text(text: str) -> str:
+    """Classify CLI stderr/error JSON text into writer_locked, quota_locked, or error."""
+    norm = normalize_text(text)
+    if any(
+        m in norm
+        for m in (
+            "already open in another app",
+            "writer lock",
+            "thread-writer-lock",
+            "locked by another",
+            "dang mo trong ung dung khac",
+        )
+    ):
+        return "writer_locked"
+    if any(
+        m in norm
+        for m in (
+            "usage limit",
+            "rate limit",
+            "rate_limit",
+            "429",
+            "out of usage",
+            "het luot su dung",
+            "het han muc",
+            "try again at",
+            "resets at",
+        )
+    ):
+        return "quota_locked"
+    return "error"
+
+
+def start_codex_cli_resume(
+    cli_exe: str,
+    thread: dict[str, Any],
+    prompt: str,
+    config: dict[str, Any],
+    logger: logging.Logger,
+    stop_event: threading.Event,
+    on_finish: Callable[[int, str], None] | None = None,
+    startup_timeout: float = 30.0,
+) -> CodexCLIRunResult:
+    """Launch `codex exec resume` cleanly via stdin UTF-8 and stream JSONL until turn starts."""
+    tid = str(thread.get("id") or "")
+    cmd = build_codex_cli_resume_command(cli_exe, thread, config)
+    cwd_raw = str(thread.get("cwd") or "").replace("\\\\?\\", "").strip()
+    valid_cwd = cwd_raw if (cwd_raw and Path(cwd_raw).is_dir()) else None
+    pre_activity = get_codex_latest_activity_epoch(config)
+
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=valid_cwd,
+            creationflags=CREATE_NO_WINDOW,
+        )
+    except Exception as e:
+        return CodexCLIRunResult("error", f"Không khởi chạy được codex.exe: {e}", thread_id=tid)
+
+    try:
+        if proc.stdin is not None:
+            proc.stdin.write(prompt.encode("utf-8"))
+            proc.stdin.flush()
+            proc.stdin.close()
+    except Exception as e:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+        return CodexCLIRunResult("error", f"Lỗi gửi prompt vào stdin CLI: {e}", thread_id=tid)
+
+    state_lock = threading.Lock()
+    state: dict[str, Any] = {
+        "confirmed_started": False,
+        "thread_started_at": None,
+        "fatal_error": "",
+        "last_message": "",
+        "stdout_lines": [],
+        "stderr_lines": [],
+        "finished": False,
+    }
+    started_ev = threading.Event()
+
+    def _read_stdout() -> None:
+        if proc.stdout is None:
+            return
+        try:
+            for raw_line in iter(proc.stdout.readline, b""):
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                with state_lock:
+                    state["stdout_lines"].append(line)
+                    if len(state["stdout_lines"]) > 120:
+                        state["stdout_lines"] = state["stdout_lines"][-100:]
+                try:
+                    ev = json.loads(line)
+                except Exception:
+                    continue
+                if not isinstance(ev, dict):
+                    continue
+                etype = str(ev.get("type") or "").lower()
+                if etype in ("turn.started", "item.started", "item.completed", "turn.completed"):
+                    item = ev.get("item")
+                    if etype == "item.completed" and isinstance(item, dict) and item.get("type") == "agent_message":
+                        msg_txt = str(item.get("text") or "").strip()
+                        if msg_txt:
+                            with state_lock:
+                                state["last_message"] = msg_txt
+                    with state_lock:
+                        state["confirmed_started"] = True
+                    started_ev.set()
+                elif etype == "thread.started":
+                    with state_lock:
+                        if state["thread_started_at"] is None:
+                            state["thread_started_at"] = time.monotonic()
+                elif etype in ("error", "turn.failed"):
+                    err_obj = ev.get("error")
+                    err_msg = ""
+                    if isinstance(err_obj, dict):
+                        err_msg = str(err_obj.get("message") or err_obj)
+                    else:
+                        err_msg = str(ev.get("message") or err_obj or line)
+                    with state_lock:
+                        state["fatal_error"] = err_msg
+                    started_ev.set()
+        except Exception:
+            pass
+
+    def _read_stderr() -> None:
+        if proc.stderr is None:
+            return
+        try:
+            for raw_line in iter(proc.stderr.readline, b""):
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                with state_lock:
+                    state["stderr_lines"].append(line)
+                    if len(state["stderr_lines"]) > 120:
+                        state["stderr_lines"] = state["stderr_lines"][-100:]
+        except Exception:
+            pass
+
+    t_out = threading.Thread(target=_read_stdout, daemon=True, name="CodexCLIStdout")
+    t_err = threading.Thread(target=_read_stderr, daemon=True, name="CodexCLIStderr")
+    t_out.start()
+    t_err.start()
+
+    def _wait_bg() -> None:
+        rc = proc.wait()
+        t_out.join(timeout=2.0)
+        t_err.join(timeout=2.0)
+        with state_lock:
+            state["finished"] = True
+            lmsg = str(state["last_message"] or "")
+        if on_finish is not None:
+            try:
+                on_finish(rc, lmsg)
+            except Exception:
+                pass
+
+    threading.Thread(target=_wait_bg, daemon=True, name="CodexCLIWaiter").start()
+
+    deadline = time.monotonic() + max(5.0, float(startup_timeout))
+    while time.monotonic() < deadline and not stop_event.is_set():
+        with state_lock:
+            fatal = str(state["fatal_error"])
+            confirmed = bool(state["confirmed_started"])
+            ts_at = state["thread_started_at"]
+            lmsg = str(state["last_message"])
+        if fatal:
+            cls = classify_cli_error_text(fatal)
+            return CodexCLIRunResult(cls, fatal[:240], process=None, thread_id=tid, last_message=lmsg)
+        if confirmed:
+            return CodexCLIRunResult(
+                "started",
+                f"Đã xác nhận Codex CLI bắt đầu lượt chạy mới trên thread {tid[:8]}.",
+                process=proc,
+                thread_id=tid,
+                last_message=lmsg,
+            )
+        rc = proc.poll()
+        if rc is not None:
+            t_out.join(timeout=1.5)
+            t_err.join(timeout=1.5)
+            with state_lock:
+                combined = "\n".join(state["stderr_lines"] + state["stdout_lines"][-20:])
+                lmsg = str(state["last_message"])
+            if rc == 0:
+                return CodexCLIRunResult(
+                    "completed",
+                    f"Codex CLI đã hoàn tất lượt chạy trên thread {tid[:8]}.",
+                    process=None,
+                    thread_id=tid,
+                    last_message=lmsg,
+                )
+            cls = classify_cli_error_text(combined)
+            snippet = (combined.strip().splitlines()[-1] if combined.strip() else f"exit code {rc}")[:240]
+            return CodexCLIRunResult(cls, snippet, process=None, thread_id=tid, last_message=lmsg)
+        if ts_at is not None and (time.monotonic() - ts_at) >= 3.0:
+            return CodexCLIRunResult(
+                "started",
+                f"Codex CLI đã gắn thread {tid[:8]} và đang chạy ổn định.",
+                process=proc,
+                thread_id=tid,
+            )
+        started_ev.wait(timeout=0.2)
+
+    if proc.poll() is None and get_codex_latest_activity_epoch(config) > pre_activity:
+        return CodexCLIRunResult(
+            "started",
+            f"Codex CLI đang chạy và đã cập nhật hoạt động thread {tid[:8]}.",
+            process=proc,
+            thread_id=tid,
+        )
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+    with state_lock:
+        combined = "\n".join(state["stderr_lines"] + state["stdout_lines"][-10:])
+    cls = classify_cli_error_text(combined) if combined else "error"
+    msg = combined.strip()[:240] if combined.strip() else "Quá thời gian chờ Codex CLI khởi động lượt chạy."
+    return CodexCLIRunResult(cls, msg, process=None, thread_id=tid)
 
 
 def save_failure_diagnostic_bundle(
@@ -1558,6 +1953,43 @@ def run_preflight_check(config: dict[str, Any]) -> list[dict[str, str]]:
         "level": "ok" if lock_ok else "warn",
         "detail": lock_msg,
     })
+
+    # 8. Zero-UI CLI (codex.exe exec resume)
+    send_method = str(config.get("send_method") or "auto").strip().lower()
+    if app_name.lower() != "codex":
+        checks.append({
+            "name": "8. Gửi trực tiếp CLI",
+            "level": "ok",
+            "detail": f"Ứng dụng {app_name} dùng chế độ GUI OCR.",
+        })
+    elif send_method == "gui_only":
+        checks.append({
+            "name": "8. Gửi trực tiếp CLI",
+            "level": "warn",
+            "detail": "Đang chọn 'Chỉ GUI' (không dùng codex.exe).",
+        })
+    else:
+        cli_exe = discover_codex_cli_executable(config)
+        thread = resolve_target_codex_thread(config)
+        if not cli_exe:
+            checks.append({
+                "name": "8. Gửi trực tiếp CLI",
+                "level": "fail" if send_method == "cli_only" else "warn",
+                "detail": "Không tìm thấy codex.exe -> sẽ dùng dự phòng GUI.",
+            })
+        elif not thread:
+            checks.append({
+                "name": "8. Gửi trực tiếp CLI",
+                "level": "warn",
+                "detail": "Thấy codex.exe nhưng chưa khớp thread mục tiêu.",
+            })
+        else:
+            lock_note = "đang mở trên Desktop" if thread.get("is_locked") else "đã nhả khóa (chạy Zero-UI ngay!)"
+            checks.append({
+                "name": "8. Gửi trực tiếp CLI",
+                "level": "ok",
+                "detail": f"Chế độ '{send_method}' • Thread {thread['id'][:8]} ({lock_note}).",
+            })
     return checks
 
 
@@ -3346,6 +3778,8 @@ class WatcherEngine:
         self.history = HistoryStore(hist_path)
         self.keep_awake = KeepAwake()
         self.power_plan = PowerPlanController()
+        self._active_cli_proc: subprocess.Popen | None = None
+        self._active_cli_thread_label: str = ""
 
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -3707,6 +4141,140 @@ class WatcherEngine:
         if saved is not None:
             self._log("INFO", f"[Hộp đen] Đã lưu ảnh + OCR chẩn đoán: {saved.name}")
 
+    def is_cli_turn_running(self) -> bool:
+        """Return True if a background Zero-UI `codex exec resume` process is still running."""
+        proc = self._active_cli_proc
+        return bool(proc is not None and proc.poll() is None)
+
+    def close_codex_desktop_for_cli_unlock(
+        self, cfg: dict[str, Any], target_tid: str, timeout: float = 6.0
+    ) -> bool:
+        """Close main Codex Desktop GUI processes cleanly so thread-writer-lock is released for CLI."""
+        override = str(cfg.get("codex_state_dir") or "").strip()
+        codex_dir = Path(override) if override else (Path.home() / ".codex")
+        proc_names, _, _, _ = resolve_target_config(cfg)
+        procs = find_codex_processes(proc_names)
+        for pinfo in procs:
+            try:
+                proc = psutil.Process(int(pinfo["pid"]))
+                children = proc.children(recursive=True)
+                for ch in children:
+                    try:
+                        ch.terminate()
+                    except Exception:
+                        pass
+                proc.terminate()
+                psutil.wait_procs(children + [proc], timeout=3.0)
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+        deadline = time.monotonic() + max(1.0, timeout)
+        while time.monotonic() < deadline:
+            if not is_thread_writer_locked(codex_dir, target_tid):
+                return True
+            time.sleep(0.25)
+        return not is_thread_writer_locked(codex_dir, target_tid)
+
+    def _try_cli_direct_send(
+        self,
+        cfg: dict[str, Any],
+        prompt: str,
+        reset_label: str,
+        wake_label: str,
+        attempt: int,
+    ) -> tuple[str, str]:
+        """Attempt Zero-UI direct resume via `codex exec resume`. Returns (outcome, detail)."""
+        target_app = str(cfg.get("target_app") or "Codex")
+        send_method = str(cfg.get("send_method") or "auto").strip().lower()
+        if target_app.lower() != "codex" or send_method not in ("auto", "cli_only"):
+            return "fallback_gui", ""
+
+        cli_exe = discover_codex_cli_executable(cfg)
+        if not cli_exe:
+            return ("retry" if send_method == "cli_only" else "fallback_gui"), "Không tìm thấy codex.exe."
+
+        thread = resolve_target_codex_thread(cfg)
+        if not thread:
+            return (
+                ("retry" if send_method == "cli_only" else "fallback_gui"),
+                "Không tìm thấy thread Codex mục tiêu trong state_5.sqlite.",
+            )
+
+        override = str(cfg.get("codex_state_dir") or "").strip()
+        codex_dir = Path(override) if override else (Path.home() / ".codex")
+        tid = str(thread["id"])
+        tlabel = str(thread.get("label") or tid[:8])
+
+        if is_thread_writer_locked(codex_dir, tid):
+            if send_method == "cli_only" or cfg.get("close_codex_desktop_for_cli", False):
+                if not self.dry_run:
+                    self._log(
+                        "INFO",
+                        f"[CLI - Lần #{attempt}] Thread {tid[:8]} đang bị Codex Desktop giữ khóa -> đóng tạm Desktop để giải phóng...",
+                    )
+                    unlocked = self.close_codex_desktop_for_cli_unlock(cfg, tid)
+                    if not unlocked:
+                        return "retry", f"Thread {tid[:8]} vẫn chưa nhả khóa sau khi đóng Desktop."
+            else:
+                self._log(
+                    "INFO",
+                    f"[CLI - Lần #{attempt}] Thread {tid[:8]} đang mở trong Codex Desktop -> chuyển sang gửi GUI.",
+                )
+                return "fallback_gui", "Thread đang mở trong Codex Desktop."
+
+        if self.dry_run:
+            self.success_count += 1
+            self.history.add_record(target_app, reset_label, wake_label, attempt, "DRY-RUN (CLI)", f"[{tid[:8]}] {prompt}")
+            if self.on_history_update:
+                self.on_history_update()
+            return "success", f"[DRY-RUN] Giả lập gửi Zero-UI CLI vào thread {tid[:8]}."
+
+        self._log("INFO", f"[CLI - Lần #{attempt}] Đang gửi Zero-UI vào thread {tid[:8]} ('{tlabel}')...")
+
+        def _on_cli_done(rc: int, last_msg: str) -> None:
+            short = (last_msg.splitlines()[-1] if last_msg else "")[:120]
+            if rc == 0:
+                self._log("INFO", f"[CLI Hoàn tất] Thread {tid[:8]} kết thúc (exit=0). {short}")
+            else:
+                self._log("WARNING", f"[CLI Kết thúc lỗi] Thread {tid[:8]} exit={rc}. {short}")
+
+        res = start_codex_cli_resume(
+            cli_exe=cli_exe,
+            thread=thread,
+            prompt=prompt,
+            config=cfg,
+            logger=self.logger,
+            stop_event=self._stop_event,
+            on_finish=_on_cli_done,
+        )
+        if res.status in ("started", "completed"):
+            self._active_cli_proc = res.process
+            self._active_cli_thread_label = f"{tlabel} ({tid[:8]})"
+            self.success_count += 1
+            self._log("INFO", f"[THÀNH CÔNG #{self.success_count} - Zero-UI CLI] {res.detail}")
+            self.history.add_record(
+                target_app=target_app,
+                reset_time=reset_label,
+                wake_time=wake_label,
+                attempts=attempt,
+                status="THÀNH CÔNG (CLI)",
+                note=f"[{tid[:8]}] {prompt}",
+            )
+            if self.on_history_update:
+                self.on_history_update()
+            self._notify(
+                "Đã tiếp tục bằng Zero-UI CLI!",
+                f"Phiên #{self.success_count} đã chạy ngầm trên thread {tid[:8]}.",
+                "success",
+            )
+            return "success", res.detail
+
+        if res.status == "quota_locked":
+            return "quota_locked", f"CLI báo hết quota: {res.detail}"
+        if send_method == "cli_only":
+            return "retry", f"CLI lỗi ({res.status}): {res.detail}"
+        self._log("WARNING", f"[CLI] {res.detail} -> tự động dự phòng sang gửi GUI.")
+        return "fallback_gui", res.detail
+
     def _run_verify_until_success(
         self,
         ocr_backend: OCRBackend,
@@ -3765,6 +4333,47 @@ class WatcherEngine:
                     f"Chu kỳ kiểm tra #{attempt} (mỗi {retry_interval}s, tối đa {max_wait_min}p)",
                     None,
                 )
+
+                # Tầng 0 (không cần đánh thức màn hình): kiểm tra telemetry + mạng + thử Zero-UI CLI trước
+                qsnap_early = read_codex_local_quota(cfg)
+                if (
+                    qsnap_early is not None
+                    and not qsnap_early.primary_expired
+                    and qsnap_early.primary_remaining_percent <= 0.0
+                    and qsnap_early.primary_resets_at is not None
+                    and (qsnap_early.primary_resets_at - datetime.datetime.now()).total_seconds() > 15
+                ):
+                    rem_s = int((qsnap_early.primary_resets_at - datetime.datetime.now()).total_seconds())
+                    self._log(
+                        "INFO",
+                        f"[Lần #{attempt}] Telemetry báo 5h còn 0% (còn {rem_s}s tới {qsnap_early.primary_resets_at.strftime('%H:%M:%S')}), thử lại sau {retry_interval}s...",
+                    )
+                    self._release_display_if_allowed(cfg)
+                    self._sleep_interruptible(retry_interval, break_on_pause=not manual_trigger)
+                    continue
+
+                if not self.dry_run and cfg.get("check_internet_before_send", True) and not check_internet_connection():
+                    self._log(
+                        "WARNING",
+                        f"[Lần #{attempt}] Mất kết nối Internet -> chờ có mạng lại sau {retry_interval}s...",
+                    )
+                    self._release_display_if_allowed(cfg)
+                    self._sleep_interruptible(retry_interval, break_on_pause=not manual_trigger)
+                    continue
+
+                send_method = str(cfg.get("send_method") or "auto").strip().lower()
+                if target_app.lower() == "codex" and send_method in ("auto", "cli_only"):
+                    cli_outcome, cli_detail = self._try_cli_direct_send(cfg, prompt, reset_label, wake_label, attempt)
+                    if cli_outcome == "success":
+                        return True
+                    if cli_outcome in ("quota_locked", "retry"):
+                        self._log("WARNING", f"[CLI - Lần #{attempt}] {cli_detail}. Thử lại sau {retry_interval}s...")
+                        self._maybe_save_failure_bundle(
+                            ocr_backend, None, cfg, f"cli_{cli_outcome}", attempt, cli_detail, None
+                        )
+                        self._release_display_if_allowed(cfg)
+                        self._sleep_interruptible(retry_interval, break_on_pause=not manual_trigger)
+                        continue
 
                 self._wake_display_if_needed(cfg, f"kiểm tra mở khóa #{attempt}")
 
@@ -4097,7 +4706,11 @@ class WatcherEngine:
         self._apply_keep_awake()
 
         init_cfg = self._get_cfg()
-        if init_cfg.get("auto_open_codex_on_startup", True) and not self._pause_event.is_set():
+        if (
+            init_cfg.get("auto_open_codex_on_startup", True)
+            and not self._pause_event.is_set()
+            and str(init_cfg.get("send_method") or "auto").strip().lower() != "cli_only"
+        ):
             app_name = str(init_cfg.get("target_app") or "Codex")
             self._status("STARTING", f"Đang mở {app_name}...", "Tự động khôi phục / khởi chạy cửa sổ mục tiêu", None)
             ok, msg = self.ensure_target_ready(launch_if_missing=True)
@@ -4148,6 +4761,17 @@ class WatcherEngine:
                     self._sleep_interruptible(0.5)
                     continue
 
+                if self.is_cli_turn_running():
+                    self._refresh_local_quota(cfg)
+                    self._status(
+                        "CLI_RUNNING",
+                        "Codex CLI đang chạy ngầm",
+                        f"Đang thực thi trên: {self._active_cli_thread_label}",
+                        None,
+                    )
+                    self._sleep_interruptible(max(5, int(cfg.get("poll_interval_seconds", 15))), break_on_pause=True)
+                    continue
+
                 poll_interval = max(3, int(cfg.get("poll_interval_seconds", 15)))
                 buffer_seconds = max(0, int(cfg.get("buffer_seconds", 90)))
                 max_retries = int(cfg.get("max_retries", 10))
@@ -4166,7 +4790,21 @@ class WatcherEngine:
                 if not snap and not local_trig:
                     app_name = str(cfg.get("target_app") or "Codex")
                     self._record_diagnostic(None, win_now, None, False, "")
-                    self._status("WAITING_WINDOW", f"Chưa thấy {app_name}", "Đang chờ cửa sổ mở...", None)
+                    s_method = str(cfg.get("send_method") or "auto").strip().lower()
+                    if (
+                        qsnap is not None
+                        and app_name.lower() == "codex"
+                        and s_method in ("auto", "cli_only")
+                        and discover_codex_cli_executable(cfg)
+                    ):
+                        self._status(
+                            "WATCHING",
+                            "Đang canh quota",
+                            f"Telemetry • 5h còn {qsnap.primary_remaining_percent:.0f}% • Sẵn sàng Zero-UI CLI",
+                            None,
+                        )
+                    else:
+                        self._status("WAITING_WINDOW", f"Chưa thấy {app_name}", "Đang chờ cửa sổ mở...", None)
                     self._sleep_interruptible(poll_interval, break_on_pause=True)
                     continue
 

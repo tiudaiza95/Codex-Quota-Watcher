@@ -23,7 +23,11 @@ Công cụ Windows giúp tự động theo dõi hạn mức sử dụng (5 giờ
   - Nhận diện thẻ đính kèm **`Văn bản đã dán.txt`** khi dán prompt dài, tăng thời gian chờ trước khi `Enter`.
   - Khóa **Foreground Window** ngay trước `Ctrl+V` để tuyệt đối không dán nhầm sang cửa sổ khác.
   - Kiểm tra kết nối Internet trước khi gửi, tự gửi `Ctrl+R` (lần lỗi #3) / khởi động lại sạch Codex (lần #5) nếu giao diện bị treo.
-  - Tự lưu ảnh + văn bản OCR vào `debug_failures/` (tự dọn giữ 10 bản mới nhất), **Chọn nhanh đoạn chat** từ SQLite và nút **Kiểm tra 7/7** trước khi đi ngủ.
+  - Tự lưu ảnh + văn bản OCR vào `debug_failures/` (tự dọn giữ 10 bản mới nhất), **Chọn nhanh đoạn chat** từ SQLite (ghim cả UUID thread) và nút **Kiểm tra 8/8** trước khi đi ngủ.
+- **Gửi trực tiếp Zero-UI (`codex.exe exec resume`, Giai đoạn 2):**
+  - Chế độ **Tự động (`auto`)**: ưu tiên gửi prompt UTF-8 trực tiếp qua `codex.exe exec resume --json` khi đoạn chat không bị Codex Desktop giữ khóa (`thread-writer-locks`) — không cần bật màn hình, không cần chuột/OCR, miễn nhiễm 100% với đổi giao diện.
+  - Khi thread đang mở sẵn trong Codex Desktop, tự động dự phòng mượt sang luồng GUI Bước A/B/C (hoặc chọn **Chỉ CLI** nếu muốn chạy ngầm hoàn toàn không mở Desktop).
+  - Tự kế thừa quyền **Toàn quyền tiếp cận** khi thread gốc đã đặt `approval_mode=never` & `sandbox_policy=disabled`.
 - **Giao diện iOS 18 Dark Mode + System Tray:**
   - Thiết kế gọn nhẹ tự co giãn vừa màn hình, 4 tab điều hướng: **Trang chủ**, **Prompt**, **Lịch sử** (gồm **Hôm nay / Nhật ký / Chẩn đoán OCR**), **Cài đặt**.
   - Chạy ngầm không hiện cửa sổ CMD bằng `pythonw.exe`.
