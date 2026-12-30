@@ -32,7 +32,7 @@
   "auto_click_retry_on_app_lock": true,
   "auto_close_duplicate_codex_on_lock": true,
   "codex_state_dir": "",
-  "minimize_to_tray": true,
+  "minimize_to_tray": false,
   "prevent_sleep": true,
   "allow_display_off_while_waiting": true,
   "keep_display_on": false,

@@ -77,7 +77,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "auto_click_retry_on_app_lock": True,
     "auto_close_duplicate_codex_on_lock": True,
     "codex_state_dir": "",
-    "minimize_to_tray": True,
+    "minimize_to_tray": False,
     "prevent_sleep": True,
     "allow_display_off_while_waiting": True,
     "keep_display_on": False,
@@ -2232,6 +2232,51 @@ def discover_codex_executable(config: dict[str, Any]) -> str | None:
     return None
 
 
+def discover_codex_msix_launcher(config: dict[str, Any], exe_path_hint: str = "") -> str | None:
+    """Return a single-instance MSIX AUMID or .lnk shortcut to wake a tray-hidden Codex window.
+
+    Never returns raw chatgpt-desktop.exe or app\\ChatGPT.exe to avoid duplicate instances or
+    bypassing Electron's native single-instance window restore handler.
+    """
+    hint = (exe_path_hint or "").strip()
+    if hint and "openai.codex_" in hint.lower():
+        for part in Path(hint).parts:
+            if part.lower().startswith("openai.codex_"):
+                parts = part.split("_")
+                if len(parts) >= 2 and parts[-1]:
+                    return f"shell:AppsFolder\\OpenAI.Codex_{parts[-1]}!App"
+
+    desktop_lnk = Path.home() / "Desktop" / "ChatGPT.lnk"
+    if desktop_lnk.exists():
+        return str(desktop_lnk)
+
+    appdata = Path(os.environ.get("APPDATA", str(Path.home() / "AppData" / "Roaming")))
+    start_menu = appdata / "Microsoft" / "Windows" / "Start Menu" / "Programs"
+    for name in ("ChatGPT.lnk", "Codex.lnk"):
+        cand = start_menu / name
+        if cand.exists():
+            return str(cand)
+
+    winapps_root = Path(r"C:\Program Files\WindowsApps")
+    if winapps_root.exists():
+        try:
+            for pkg_dir in sorted(winapps_root.glob("OpenAI.Codex_*"), reverse=True):
+                parts = pkg_dir.name.split("_")
+                if len(parts) >= 2 and parts[-1]:
+                    return f"shell:AppsFolder\\OpenAI.Codex_{parts[-1]}!App"
+        except Exception:
+            pass
+
+    override = str(config.get("codex_exe_path") or "").strip()
+    if override:
+        ov_lower = override.lower()
+        if ov_lower.startswith("shell:appsfolder\\"):
+            return override
+        if ov_lower.endswith(".lnk") and Path(override).exists():
+            return override
+    return None
+
+
 def launch_executable(exe_path: str) -> None:
     """Launch target Windows executable, .lnk shortcut, or MSIX AppsFolder AUMID cleanly."""
     if exe_path.lower().startswith("shell:appsfolder\\"):
@@ -2481,23 +2526,67 @@ find_target_window = find_codex_window
 
 
 def activate_window(hwnd: int) -> bool:
-    """Restore (including hidden-to-tray) and bring target window to foreground."""
+    """Restore (only if minimized) and safely bring a visible target window to foreground."""
     if not hwnd or not user32.IsWindow(hwnd):
         return False
     if not user32.IsWindowVisible(hwnd):
-        user32.ShowWindow(hwnd, SW_SHOW)
-        time.sleep(0.15)
+        return False
     if user32.IsIconic(hwnd):
         user32.ShowWindow(hwnd, SW_RESTORE)
-        time.sleep(0.2)
-    user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE)
-    time.sleep(0.05)
-    user32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE)
-    user32.keybd_event(0x12, 0, 0, 0)
-    user32.SetForegroundWindow(hwnd)
-    user32.BringWindowToTop(hwnd)
-    user32.keybd_event(0x12, 0, 2, 0)
-    time.sleep(0.45)
+        time.sleep(0.25)
+
+    fg_hwnd = int(user32.GetForegroundWindow())
+    if fg_hwnd != int(hwnd):
+        cur_tid = int(kernel32.GetCurrentThreadId())
+        fg_tid = int(user32.GetWindowThreadProcessId(fg_hwnd, None)) if fg_hwnd else 0
+        target_tid = int(user32.GetWindowThreadProcessId(hwnd, None))
+        attached_fg = False
+        attached_target = False
+        try:
+            if fg_tid and fg_tid != cur_tid:
+                try:
+                    attached_fg = bool(
+                        user32.AttachThreadInput(
+                            wintypes.DWORD(cur_tid), wintypes.DWORD(fg_tid), wintypes.BOOL(True)
+                        )
+                    )
+                except Exception:
+                    attached_fg = False
+            if target_tid and target_tid != cur_tid and target_tid != fg_tid:
+                try:
+                    attached_target = bool(
+                        user32.AttachThreadInput(
+                            wintypes.DWORD(cur_tid), wintypes.DWORD(target_tid), wintypes.BOOL(True)
+                        )
+                    )
+                except Exception:
+                    attached_target = False
+            user32.BringWindowToTop(hwnd)
+            user32.SetForegroundWindow(hwnd)
+        finally:
+            if attached_target:
+                try:
+                    user32.AttachThreadInput(
+                        wintypes.DWORD(cur_tid), wintypes.DWORD(target_tid), wintypes.BOOL(False)
+                    )
+                except Exception:
+                    pass
+            if attached_fg:
+                try:
+                    user32.AttachThreadInput(
+                        wintypes.DWORD(cur_tid), wintypes.DWORD(fg_tid), wintypes.BOOL(False)
+                    )
+                except Exception:
+                    pass
+
+        if int(user32.GetForegroundWindow()) != int(hwnd):
+            user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE)
+            time.sleep(0.05)
+            user32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE)
+            user32.BringWindowToTop(hwnd)
+            user32.SetForegroundWindow(hwnd)
+
+    time.sleep(0.35)
     return True
 
 
@@ -4136,11 +4225,47 @@ class WatcherEngine:
 
         hidden_win = find_codex_window(cfg, include_hidden=True)
         if hidden_win:
+            is_electron_or_codex = (app_name.lower() == "codex") or (
+                hidden_win.class_name == "Chrome_WidgetWin_1"
+            )
+            if is_electron_or_codex:
+                msix_launcher = discover_codex_msix_launcher(cfg, exe_path_hint=hidden_win.exe_path)
+                if not msix_launcher:
+                    return (
+                        False,
+                        f"Cửa sổ {app_name} đang ẩn trong khay hệ thống — hãy bấm icon trên khay hệ thống hoặc Start Menu để mở lại (tránh đóng băng giao diện).",
+                    )
+                self._log(
+                    "INFO",
+                    f"Cửa sổ {app_name} đang ẩn trong khay hệ thống -> đánh thức qua MSIX: {msix_launcher}",
+                )
+                try:
+                    launch_executable(msix_launcher)
+                except Exception as e:
+                    return False, f"Lỗi khi đánh thức {app_name} qua MSIX ({msix_launcher}): {e}"
+
+                deadline = time.monotonic() + 8.0
+                while time.monotonic() < deadline and not self._stop_event.is_set():
+                    vis_win = find_codex_window(cfg, include_hidden=False)
+                    if vis_win:
+                        time.sleep(0.3)
+                        activate_window(vis_win.hwnd)
+                        return (
+                            True,
+                            f"Đã đánh thức cửa sổ '{vis_win.title}' từ khay hệ thống qua MSIX (giữ nguyên thao tác chuột/phím).",
+                        )
+                    time.sleep(0.4)
+                return (
+                    False,
+                    f"Đã gửi tín hiệu đánh thức {app_name} từ khay hệ thống nhưng cửa sổ chưa hiện.",
+                )
+
+            user32.ShowWindow(hidden_win.hwnd, SW_SHOW)
+            time.sleep(0.2)
             activate_window(hidden_win.hwnd)
-            time.sleep(0.6)
             return (
                 True,
-                f"Đã khôi phục cửa sổ '{hidden_win.title}' từ khay hệ thống (không tạo tiến trình trùng).",
+                f"Đã khôi phục cửa sổ '{hidden_win.title}' từ khay hệ thống.",
             )
 
         if not launch_if_missing:

@@ -57,6 +57,7 @@ IOS_ICON_NAMES = (
     "chevron_down",
     "chevron_right",
     "pin",
+    "power",
     "pause",
     "play",
     "scan",
@@ -111,6 +112,16 @@ def make_ios_icon(name: str, color: str, size: int = 20) -> ctk.CTkImage:
         draw.polygon([P(0.39, 0.26), P(0.61, 0.26), P(0.64, 0.52), P(0.36, 0.52)], fill=color)
         _draw_thick_polyline(draw, [P(0.24, 0.54), P(0.76, 0.54)], color, stroke * 1.05)
         _draw_thick_polyline(draw, [P(0.50, 0.54), P(0.50, 0.87)], color, stroke * 0.95)
+    elif name == "power":
+        cx, cy = 0.50 * s, 0.54 * s
+        r = 0.30 * s
+        w_int = max(1, int(round(stroke * 1.05)))
+        draw.arc([cx - r, cy - r, cx + r, cy + r], start=310, end=230, fill=color, width=w_int)
+        r_mid = r - w_int / 2.0
+        for deg in (310, 230):
+            rad = math.radians(deg)
+            _draw_rounded_cap(draw, cx + math.cos(rad) * r_mid, cy + math.sin(rad) * r_mid, w_int / 2.0, color)
+        _draw_thick_polyline(draw, [P(0.50, 0.16), P(0.50, 0.50)], color, stroke * 1.05)
     elif name == "pause":
         rad = 0.06 * s
         draw.rounded_rectangle([0.30 * s, 0.21 * s, 0.43 * s, 0.79 * s], radius=rad, fill=color)
@@ -372,6 +383,7 @@ class CodexWatcherApp(ctk.CTk):
             "chevron_right_sub": make_ios_icon("chevron_right", IOS_SUB, size=13),
             "pin_idle": make_ios_icon("pin", IOS_TEXT_SOFT, size=15),
             "pin_active": make_ios_icon("pin", IOS_TEXT, size=15),
+            "power_red": make_ios_icon("power", IOS_RED, size=15),
             "pause_dark": make_ios_icon("pause", "#000000", size=17),
             "play_dark": make_ios_icon("play", "#000000", size=17),
             "scan_blue": make_ios_icon("scan", IOS_BLUE, size=18),
@@ -494,7 +506,7 @@ class CodexWatcherApp(ctk.CTk):
         # Compact iOS Header (42px)
         hdr = ctk.CTkFrame(page, fg_color="transparent")
         hdr.pack(fill="x", padx=14, pady=(8, 6))
-        ctk.CTkLabel(hdr, text="Quota Watcher", font=self._font(20, "bold"), text_color=IOS_TEXT).pack(side="left")
+        ctk.CTkLabel(hdr, text="Quota Watcher", font=self._font(17, "bold"), text_color=IOS_TEXT).pack(side="left")
 
         right_bar = ctk.CTkFrame(hdr, fg_color="transparent")
         right_bar.pack(side="right")
@@ -502,9 +514,9 @@ class CodexWatcherApp(ctk.CTk):
         ctk.CTkButton(
             right_bar,
             text="Kiểm tra",
-            height=30,
-            width=72,
-            corner_radius=15,
+            height=28,
+            width=64,
+            corner_radius=14,
             fg_color="#122B20",
             hover_color="#1A3E2E",
             border_width=1,
@@ -512,37 +524,55 @@ class CodexWatcherApp(ctk.CTk):
             text_color=IOS_GREEN,
             font=self._font(11, "bold"),
             command=self._open_preflight_dialog,
-        ).pack(side="left", padx=(0, 6))
+        ).pack(side="left", padx=(0, 5))
 
         self.pin_btn = ctk.CTkButton(
             right_bar,
             text="",
             image=self._icons["pin_idle"],
-            width=32,
-            height=32,
-            corner_radius=16,
+            width=30,
+            height=30,
+            corner_radius=15,
+            border_spacing=0,
             fg_color=IOS_CARD,
             hover_color=IOS_ELEVATED,
             border_width=1,
             border_color=IOS_BORDER_SUBTLE,
             command=self._toggle_always_on_top,
         )
-        self.pin_btn.pack(side="left", padx=(0, 5))
+        self.pin_btn.pack(side="left", padx=(0, 4))
 
         self.tray_btn = ctk.CTkButton(
             right_bar,
             text="",
             image=self._icons["chevron_down"],
-            width=32,
-            height=32,
-            corner_radius=16,
+            width=30,
+            height=30,
+            corner_radius=15,
+            border_spacing=0,
             fg_color=IOS_CARD,
             hover_color=IOS_ELEVATED,
             border_width=1,
             border_color=IOS_BORDER_SUBTLE,
             command=self._hide_to_tray,
         )
-        self.tray_btn.pack(side="left")
+        self.tray_btn.pack(side="left", padx=(0, 4))
+
+        self.quit_btn = ctk.CTkButton(
+            right_bar,
+            text="",
+            image=self._icons["power_red"],
+            width=30,
+            height=30,
+            corner_radius=15,
+            border_spacing=0,
+            fg_color="#331818",
+            hover_color="#4D2222",
+            border_width=1,
+            border_color="#5C2828",
+            command=self.quit_app,
+        )
+        self.quit_btn.pack(side="left")
 
         # Live Activity Hero Card
         hero = ctk.CTkFrame(
@@ -1361,7 +1391,7 @@ class CodexWatcherApp(ctk.CTk):
         self.auto_retry_app_lock_var = ctk.BooleanVar(value=True)
         self.auto_close_dup_var = ctk.BooleanVar(value=True)
         self.auto_open_var = ctk.BooleanVar(value=True)
-        self.tray_var = ctk.BooleanVar(value=True)
+        self.tray_var = ctk.BooleanVar(value=False)
         self.notify_var = ctk.BooleanVar(value=True)
         self.auto_min_var = ctk.BooleanVar(value=True)
         self.auto_recover_var = ctk.BooleanVar(value=True)
@@ -1374,7 +1404,7 @@ class CodexWatcherApp(ctk.CTk):
         self._add_ios_switch_row(c_util, "Tự bấm 'Thử lại' khi mở ở app khác", self.auto_retry_app_lock_var, add_sep=True)
         self._add_ios_switch_row(c_util, "Tự đóng bản Codex trùng nếu bị khóa", self.auto_close_dup_var, add_sep=True)
         self._add_ios_switch_row(c_util, "Tự mở Codex khi khởi chạy", self.auto_open_var, add_sep=True)
-        self._add_ios_switch_row(c_util, "Thu nhỏ xuống khay hệ thống", self.tray_var, add_sep=True)
+        self._add_ios_switch_row(c_util, "Bấm × thu xuống khay (thay vì thoát)", self.tray_var, add_sep=True)
         self._add_ios_switch_row(c_util, "Thông báo Windows + Âm báo", self.notify_var, add_sep=True)
         self._add_ios_switch_row(c_util, "Tự ẩn cửa sổ khi chụp màn hình", self.auto_min_var, add_sep=True)
         self._add_ios_switch_row(c_util, "Tự làm mới Codex khi treo (Ctrl+R)", self.auto_recover_var, add_sep=True)
@@ -1440,6 +1470,20 @@ class CodexWatcherApp(ctk.CTk):
             font=self._font(11, "bold"),
             command=self._browse_codex_exe,
         ).pack(side="right")
+
+        ctk.CTkButton(
+            scroll,
+            text="Thoát Codex Quota Watcher",
+            height=38,
+            corner_radius=14,
+            fg_color="#2A1515",
+            hover_color="#3F1D1D",
+            border_width=1,
+            border_color="#5C2828",
+            text_color=IOS_RED,
+            font=self._font(12, "bold"),
+            command=self.quit_app,
+        ).pack(fill="x", padx=6, pady=(10, 4))
 
         ctk.CTkFrame(scroll, fg_color="transparent", height=10).pack()
 
@@ -1559,7 +1603,7 @@ class CodexWatcherApp(ctk.CTk):
             ent.delete(0, "end")
             ent.insert(0, str(val))
 
-        self.tray_var.set(bool(c.get("minimize_to_tray", True)))
+        self.tray_var.set(bool(c.get("minimize_to_tray", False)))
         self.local_telemetry_var.set(bool(c.get("enable_local_quota_telemetry", True)))
         sm = str(c.get("send_method", "auto")).strip().lower()
         sm_rev = {"auto": "Tự động", "cli_only": "Chỉ CLI", "gui_only": "Chỉ GUI"}
@@ -2345,7 +2389,7 @@ class CodexWatcherApp(ctk.CTk):
                 pass
 
     def _on_window_close(self) -> None:
-        if self.config_data.get("minimize_to_tray", True) and self._tray_icon is not None:
+        if self.config_data.get("minimize_to_tray", False) and self._tray_icon is not None:
             self._hide_to_tray()
         else:
             self.quit_app()

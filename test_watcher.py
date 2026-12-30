@@ -456,7 +456,12 @@ class RapidOCREndToEndTests(unittest.TestCase):
             is_minimized=False,
         )
         with tempfile.TemporaryDirectory() as tmp:
-            cfg = dict(cw.DEFAULT_CONFIG, history_file=str(Path(tmp) / "h.json"))
+            cfg = dict(
+                cw.DEFAULT_CONFIG,
+                history_file=str(Path(tmp) / "h.json"),
+                send_method="gui_only",
+                codex_state_dir=str(tmp),
+            )
             engine = cw.WatcherEngine(cfg, logger, config_path=Path(tmp) / "config.json")
 
             # Branch 1: window already open -> activate without launching
@@ -933,35 +938,110 @@ class RapidOCREndToEndTests(unittest.TestCase):
             self.assertTrue(ok)
             mk_ready.assert_called_once_with(launch_if_missing=True)
 
-    def test_ensure_target_ready_restores_hidden_tray_window_without_launching(self) -> None:
+    def test_ensure_target_ready_wakes_hidden_codex_tray_via_msix_never_raw_sw_show(self) -> None:
         logger = logging.getLogger("test_hidden_restore")
         hidden_win = cw.WindowInfo(
             hwnd=7777,
             pid=5660,
             process_name="ChatGPT.exe",
-            exe_path=r"C:\Program Files\WindowsApps\OpenAI.Codex\app\ChatGPT.exe",
+            exe_path=r"C:\Program Files\WindowsApps\OpenAI.Codex_26.325.31654.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe",
+            title="ChatGPT",
+            class_name="Chrome_WidgetWin_1",
+            rect=(0, 0, 1280, 800),
+            is_minimized=False,
+        )
+        visible_win = cw.WindowInfo(
+            hwnd=7777,
+            pid=5660,
+            process_name="ChatGPT.exe",
+            exe_path=r"C:\Program Files\WindowsApps\OpenAI.Codex_26.325.31654.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe",
             title="ChatGPT",
             class_name="Chrome_WidgetWin_1",
             rect=(0, 0, 1280, 800),
             is_minimized=False,
         )
         with tempfile.TemporaryDirectory() as tmp:
-            cfg = dict(cw.DEFAULT_CONFIG, history_file=str(Path(tmp) / "h.json"))
+            cfg = dict(
+                cw.DEFAULT_CONFIG,
+                history_file=str(Path(tmp) / "h.json"),
+                send_method="gui_only",
+                codex_state_dir=str(tmp),
+            )
             engine = cw.WatcherEngine(cfg, logger, config_path=Path(tmp) / "config.json")
+            calls = {"vis": 0}
 
             def fake_find(_cfg, include_hidden=False):
-                return hidden_win if include_hidden else None
+                if include_hidden:
+                    return hidden_win
+                calls["vis"] += 1
+                return visible_win if calls["vis"] >= 2 else None
 
             with mock.patch("codex_quota_watcher.find_codex_window", side_effect=fake_find), \
+                 mock.patch("codex_quota_watcher.user32.ShowWindow") as mk_sw, \
                  mock.patch("codex_quota_watcher.activate_window", return_value=True) as mk_act, \
                  mock.patch("codex_quota_watcher.launch_executable") as mk_launch, \
                  mock.patch("codex_quota_watcher.time.sleep"):
                 ok, msg = engine.ensure_target_ready(launch_if_missing=True)
 
             self.assertTrue(ok)
-            self.assertIn("khay hệ thống", msg)
+            self.assertIn("MSIX", msg)
+            mk_launch.assert_called_once_with("shell:AppsFolder\\OpenAI.Codex_2p2nqsd0c76g0!App")
+            for call_args in mk_sw.call_args_list:
+                self.assertNotEqual(call_args.args[1], cw.SW_SHOW)
             mk_act.assert_called_once_with(7777)
-            mk_launch.assert_not_called()
+
+    def test_activate_window_refuses_hidden_window_and_never_sends_fake_alt(self) -> None:
+        with mock.patch("codex_quota_watcher.user32.IsWindow", return_value=1), \
+             mock.patch("codex_quota_watcher.user32.IsWindowVisible", return_value=0), \
+             mock.patch("codex_quota_watcher.user32.ShowWindow") as mk_sw, \
+             mock.patch("codex_quota_watcher.user32.keybd_event") as mk_key:
+            ok_hidden = cw.activate_window(12345)
+        self.assertFalse(ok_hidden)
+        mk_sw.assert_not_called()
+        mk_key.assert_not_called()
+
+        with mock.patch("codex_quota_watcher.user32.IsWindow", return_value=1), \
+             mock.patch("codex_quota_watcher.user32.IsWindowVisible", return_value=1), \
+             mock.patch("codex_quota_watcher.user32.IsIconic", return_value=0), \
+             mock.patch("codex_quota_watcher.user32.GetForegroundWindow", side_effect=[999, 12345]), \
+             mock.patch("codex_quota_watcher.kernel32.GetCurrentThreadId", return_value=10), \
+             mock.patch("codex_quota_watcher.user32.GetWindowThreadProcessId", side_effect=[20, 30]), \
+             mock.patch("codex_quota_watcher.user32.AttachThreadInput", return_value=1), \
+             mock.patch("codex_quota_watcher.user32.BringWindowToTop", return_value=1), \
+             mock.patch("codex_quota_watcher.user32.SetForegroundWindow", return_value=1), \
+             mock.patch("codex_quota_watcher.user32.keybd_event") as mk_key, \
+             mock.patch("codex_quota_watcher.time.sleep"):
+            ok_vis = cw.activate_window(12345)
+        self.assertTrue(ok_vis)
+        mk_key.assert_not_called()
+
+    def test_gui_direct_quit_button_and_close_quits_by_default(self) -> None:
+        import codex_watcher_gui as gui
+
+        self.assertFalse(cw.DEFAULT_CONFIG["minimize_to_tray"])
+        icon = gui.make_ios_icon("power", gui.IOS_RED, 15)
+        self.assertIsInstance(icon, gui.ctk.CTkImage)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.json"
+            cfg = dict(cw.DEFAULT_CONFIG)
+            cfg["history_file"] = str(Path(tmp) / "h.json")
+            cfg["log_file"] = ""
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+
+            app = gui.CodexWatcherApp(
+                config_path=cfg_path,
+                start_engine=False,
+                start_tray=False,
+                smoke_test=True,
+            )
+            try:
+                self.assertTrue(hasattr(app, "quit_btn"))
+                self.assertFalse(app.tray_var.get())
+                app._on_window_close()
+                self.assertTrue(app._closing)
+            finally:
+                app.quit_app()
 
     def test_cleanup_duplicate_codex_only_closes_inactive_pid(self) -> None:
         fake_procs = [
@@ -1069,7 +1149,12 @@ class RapidOCREndToEndTests(unittest.TestCase):
         self.assertTrue(vr.verified, f"Expected stale-same-lock verified, got: {vr}")
 
         with tempfile.TemporaryDirectory() as tmp:
-            cfg = dict(cw.DEFAULT_CONFIG, history_file=str(Path(tmp) / "h.json"))
+            cfg = dict(
+                cw.DEFAULT_CONFIG,
+                history_file=str(Path(tmp) / "h.json"),
+                send_method="gui_only",
+                codex_state_dir=str(tmp),
+            )
             eng = cw.WatcherEngine(cfg, logger, config_path=Path(tmp) / "c.json", dry_run=False)
             ocr_mock = mock.MagicMock()
             ocr_mock.find_matching_boxes.return_value = []
@@ -1120,7 +1205,12 @@ class RapidOCREndToEndTests(unittest.TestCase):
             window_rect=(0, 0, 1280, 800),
         )
         with tempfile.TemporaryDirectory() as tmp:
-            cfg = dict(cw.DEFAULT_CONFIG, history_file=str(Path(tmp) / "h.json"))
+            cfg = dict(
+                cw.DEFAULT_CONFIG,
+                history_file=str(Path(tmp) / "h.json"),
+                send_method="gui_only",
+                codex_state_dir=str(tmp),
+            )
             eng = cw.WatcherEngine(cfg, logger, config_path=Path(tmp) / "c.json")
             ocr_mock = mock.MagicMock()
             ocr_mock._capture_window_printwindow.return_value = (fake_img, 0, 0)
