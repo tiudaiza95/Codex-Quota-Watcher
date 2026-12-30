@@ -168,6 +168,38 @@ STATUS_META: dict[str, tuple[str, str]] = {
 }
 
 
+def _style_textbox_ios(tb: ctk.CTkTextbox, hide_x_scroll: bool = True) -> None:
+    """Apply subtle dark iOS scrollbar styling and permanently suppress redundant horizontal scrollbar."""
+    try:
+        tb.configure(scrollbar_button_color="#2C2C2E", scrollbar_button_hover_color="#48484A")
+    except Exception:
+        pass
+    if hide_x_scroll:
+        try:
+            tb._hide_x_scrollbar = True
+            tb._x_scrollbar.grid_forget()
+            tb._x_scrollbar.grid = lambda *_a, **_kw: None  # prevent CTk 100ms loop from re-mapping it
+        except Exception:
+            pass
+
+
+def _apply_window_dark_chrome(win: Any) -> None:
+    """Enable Windows dark titlebar (attr 20, fallback 19) and set app icon."""
+    try:
+        if ICON_ICO_PATH.exists():
+            win.iconbitmap(str(ICON_ICO_PATH))
+    except Exception:
+        pass
+    try:
+        hwnd = ctypes.windll.user32.GetParent(win.winfo_id()) or win.winfo_id()
+        val = ctypes.c_int(1)
+        res = ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(val), ctypes.sizeof(val))
+        if res != 0:
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 19, ctypes.byref(val), ctypes.sizeof(val))
+    except Exception:
+        pass
+
+
 def acquire_single_instance_mutex(
     name: str = "Local\\CodexQuotaWatcher_SingleInstance_v1",
     focus_existing: bool = True,
@@ -461,8 +493,8 @@ class CodexWatcherApp(ctk.CTk):
 
         # Compact iOS Header (42px)
         hdr = ctk.CTkFrame(page, fg_color="transparent")
-        hdr.pack(fill="x", padx=14, pady=(10, 8))
-        ctk.CTkLabel(hdr, text="Quota Watcher", font=self._font(21, "bold"), text_color=IOS_TEXT).pack(side="left")
+        hdr.pack(fill="x", padx=14, pady=(8, 6))
+        ctk.CTkLabel(hdr, text="Quota Watcher", font=self._font(20, "bold"), text_color=IOS_TEXT).pack(side="left")
 
         right_bar = ctk.CTkFrame(hdr, fg_color="transparent")
         right_bar.pack(side="right")
@@ -520,10 +552,10 @@ class CodexWatcherApp(ctk.CTk):
             border_width=1,
             border_color=IOS_BORDER_SUBTLE,
         )
-        hero.pack(fill="x", padx=14, pady=(0, 8))
+        hero.pack(fill="x", padx=14, pady=(0, 6))
 
         top_row = ctk.CTkFrame(hero, fg_color="transparent")
-        top_row.pack(fill="x", padx=12, pady=(10, 0))
+        top_row.pack(fill="x", padx=12, pady=(8, 0))
 
         status_pill = ctk.CTkFrame(
             top_row,
@@ -553,10 +585,10 @@ class CodexWatcherApp(ctk.CTk):
         self.countdown_label = ctk.CTkLabel(
             hero,
             text="00:00:00",
-            font=self._font(36, "bold", family="Consolas"),
+            font=self._font(34, "bold", family="Consolas"),
             text_color=IOS_GREEN,
         )
-        self.countdown_label.pack(pady=(6, 2))
+        self.countdown_label.pack(pady=(4, 2))
 
         self.countdown_progress = ctk.CTkProgressBar(
             hero,
@@ -566,7 +598,7 @@ class CodexWatcherApp(ctk.CTk):
             progress_color=IOS_GREEN,
         )
         self.countdown_progress.set(1.0)
-        self.countdown_progress.pack(fill="x", padx=14, pady=(0, 4))
+        self.countdown_progress.pack(fill="x", padx=14, pady=(0, 3))
 
         self.subtitle_label = ctk.CTkLabel(
             hero,
@@ -576,7 +608,7 @@ class CodexWatcherApp(ctk.CTk):
             wraplength=356,
             justify="center",
         )
-        self.subtitle_label.pack(padx=12, pady=(0, 8))
+        self.subtitle_label.pack(padx=12, pady=(0, 6))
 
         # Fixed-height Dual Quota Strip (prevents CTkFrame empty vertical expansion!)
         quota_strip = ctk.CTkFrame(
@@ -585,13 +617,13 @@ class CodexWatcherApp(ctk.CTk):
             corner_radius=14,
             border_width=1,
             border_color="#262629",
-            height=64,
+            height=60,
         )
-        quota_strip.pack(fill="x", padx=12, pady=(0, 8))
+        quota_strip.pack(fill="x", padx=12, pady=(0, 6))
         quota_strip.pack_propagate(False)
 
         q5 = ctk.CTkFrame(quota_strip, fg_color="transparent")
-        q5.pack(side="left", fill="both", expand=True, padx=(10, 8), pady=7)
+        q5.pack(side="left", fill="both", expand=True, padx=(10, 8), pady=5)
         q5_top = ctk.CTkFrame(q5, fg_color="transparent")
         q5_top.pack(fill="x")
         ctk.CTkLabel(q5_top, text="Hạn mức 5 giờ", font=self._font(10, "bold"), text_color=IOS_SUB).pack(side="left")
@@ -606,7 +638,7 @@ class CodexWatcherApp(ctk.CTk):
         ctk.CTkFrame(quota_strip, fg_color="#262629", width=1).pack(side="left", fill="y", pady=10)
 
         qw = ctk.CTkFrame(quota_strip, fg_color="transparent")
-        qw.pack(side="left", fill="both", expand=True, padx=(8, 10), pady=7)
+        qw.pack(side="left", fill="both", expand=True, padx=(8, 10), pady=5)
         qw_top = ctk.CTkFrame(qw, fg_color="transparent")
         qw_top.pack(fill="x")
         ctk.CTkLabel(qw_top, text="Hạn mức tuần", font=self._font(10, "bold"), text_color=IOS_SUB).pack(side="left")
@@ -618,20 +650,22 @@ class CodexWatcherApp(ctk.CTk):
         self.weekly_reset_lbl = ctk.CTkLabel(qw, text="Hồi: —", font=self._font(10), text_color=IOS_MUTED, anchor="w")
         self.weekly_reset_lbl.pack(fill="x")
 
-        # Bottom compact target + counters row
+        # Bottom compact target + counters row (tap badge to jump to Prompt tab)
         meta_row = ctk.CTkFrame(hero, fg_color="transparent")
-        meta_row.pack(fill="x", padx=12, pady=(0, 10))
+        meta_row.pack(fill="x", padx=12, pady=(0, 8))
         self.target_badge = ctk.CTkLabel(
             meta_row,
-            text="Mục tiêu: Codex • Tự động",
+            text="Codex • Tự động",
             font=self._font(10, "bold"),
             text_color=IOS_BLUE,
             fg_color="#122133",
             corner_radius=9,
             padx=8,
             pady=3,
+            cursor="hand2",
         )
         self.target_badge.pack(side="left")
+        self.target_badge.bind("<Button-1>", lambda _e: self._switch_tab("prompt"))
 
         self.today_pill = ctk.CTkLabel(
             meta_row,
@@ -665,10 +699,10 @@ class CodexWatcherApp(ctk.CTk):
             border_width=1,
             border_color=IOS_BORDER_SUBTLE,
         )
-        preset_card.pack(fill="x", padx=14, pady=(0, 8))
+        preset_card.pack(fill="x", padx=14, pady=(0, 6))
 
         p_hdr = ctk.CTkFrame(preset_card, fg_color="transparent")
-        p_hdr.pack(fill="x", padx=12, pady=(8, 4))
+        p_hdr.pack(fill="x", padx=12, pady=(6, 3))
         ctk.CTkLabel(p_hdr, text="CHẾ ĐỘ TREO MÁY", font=self._font(10, "bold"), text_color=IOS_SUB).pack(side="left")
         self.preset_state_lbl = ctk.CTkLabel(p_hdr, text="Treo đêm", font=self._font(10, "bold"), text_color=IOS_CYAN)
         self.preset_state_lbl.pack(side="right")
@@ -683,14 +717,14 @@ class CodexWatcherApp(ctk.CTk):
             fg_color=IOS_INSET,
             text_color=IOS_TEXT,
             corner_radius=10,
-            height=30,
+            height=28,
             font=self._font(11, "bold"),
             command=self._apply_preset,
         )
-        self.home_preset_seg.pack(fill="x", padx=10, pady=(0, 6))
+        self.home_preset_seg.pack(fill="x", padx=10, pady=(0, 5))
 
-        self.awake_pill_wrap = ctk.CTkFrame(preset_card, fg_color="#112217", corner_radius=9, height=24)
-        self.awake_pill_wrap.pack(fill="x", padx=10, pady=(0, 8))
+        self.awake_pill_wrap = ctk.CTkFrame(preset_card, fg_color="#112217", corner_radius=9, height=22)
+        self.awake_pill_wrap.pack(fill="x", padx=10, pady=(0, 6))
         self.awake_pill_wrap.pack_propagate(False)
         self.awake_indicator = ctk.CTkLabel(
             self.awake_pill_wrap,
@@ -707,19 +741,19 @@ class CodexWatcherApp(ctk.CTk):
             text="  Tạm dừng canh",
             image=self._icons["pause_dark"],
             compound="left",
-            height=42,
-            corner_radius=21,
+            height=40,
+            corner_radius=20,
             fg_color=IOS_AMBER,
             hover_color=IOS_AMBER_HOVER,
             text_color="#000000",
             font=self._font(13, "bold"),
             command=self._on_toggle_pause,
         )
-        self.toggle_btn.pack(fill="x", padx=14, pady=(0, 8))
+        self.toggle_btn.pack(fill="x", padx=14, pady=(0, 6))
 
         # 3 Control Center Quick Tiles
         tiles = ctk.CTkFrame(page, fg_color="transparent")
-        tiles.pack(fill="x", padx=14, pady=(0, 8))
+        tiles.pack(fill="x", padx=14, pady=(0, 6))
         for i in range(3):
             tiles.grid_columnconfigure(i, weight=1)
 
@@ -728,7 +762,7 @@ class CodexWatcherApp(ctk.CTk):
             text="Quét ngay",
             image=self._icons["scan_blue"],
             compound="top",
-            height=56,
+            height=52,
             corner_radius=14,
             fg_color=IOS_CARD,
             hover_color=IOS_ELEVATED,
@@ -745,7 +779,7 @@ class CodexWatcherApp(ctk.CTk):
             text="Gửi ngay",
             image=self._icons["send_green"],
             compound="top",
-            height=56,
+            height=52,
             corner_radius=14,
             fg_color=IOS_CARD,
             hover_color=IOS_ELEVATED,
@@ -762,7 +796,7 @@ class CodexWatcherApp(ctk.CTk):
             text="Mở Codex",
             image=self._icons["open_white"],
             compound="top",
-            height=56,
+            height=52,
             corner_radius=14,
             fg_color=IOS_CARD,
             hover_color=IOS_ELEVATED,
@@ -774,7 +808,7 @@ class CodexWatcherApp(ctk.CTk):
         )
         self.focus_btn.grid(row=0, column=2, padx=(4, 0), sticky="ew")
 
-        # Compact Recent Activity Card (guaranteed fully visible on 720px height!)
+        # Compact Recent Activity Card (guaranteed fully visible even at 400x640!)
         recent = ctk.CTkFrame(
             page,
             fg_color=IOS_CARD,
@@ -782,10 +816,10 @@ class CodexWatcherApp(ctk.CTk):
             border_width=1,
             border_color=IOS_BORDER_SUBTLE,
         )
-        recent.pack(fill="x", padx=14, pady=(0, 8))
+        recent.pack(fill="x", padx=14, pady=(0, 6))
 
         rec_hdr = ctk.CTkFrame(recent, fg_color="transparent")
-        rec_hdr.pack(fill="x", padx=12, pady=(8, 2))
+        rec_hdr.pack(fill="x", padx=12, pady=(6, 1))
         ctk.CTkLabel(rec_hdr, text="GẦN ĐÂY", font=self._font(10, "bold"), text_color=IOS_SUB).pack(side="left")
         ctk.CTkButton(
             rec_hdr,
@@ -818,7 +852,7 @@ class CodexWatcherApp(ctk.CTk):
             text_color=IOS_SUB,
             anchor="w",
         )
-        self.recent_sub_lbl.pack(fill="x", padx=12, pady=(0, 9))
+        self.recent_sub_lbl.pack(fill="x", padx=12, pady=(0, 7))
 
         return page
 
@@ -963,6 +997,7 @@ class CodexWatcherApp(ctk.CTk):
             font=self._font(11),
             wrap="word",
         )
+        _style_textbox_ios(self.prompt_entry)
         self.prompt_entry.pack(fill="both", expand=True, padx=12, pady=(0, 4))
         self.prompt_entry.bind("<KeyRelease>", lambda _e: self._update_prompt_count())
 
@@ -998,7 +1033,7 @@ class CodexWatcherApp(ctk.CTk):
         self.hist_body.grid_rowconfigure(0, weight=1)
         self.hist_body.grid_columnconfigure(0, weight=1)
 
-        # Subview 1: Today History
+        # Subview 1: Today & Recent History (iOS Cards instead of raw Notepad text)
         self.sub_today = ctk.CTkFrame(self.hist_body, fg_color=IOS_CARD, corner_radius=16, border_width=1, border_color=IOS_SEP)
         hist_bar = ctk.CTkFrame(self.sub_today, fg_color="transparent")
         hist_bar.pack(fill="x", side="bottom", padx=10, pady=(4, 10))
@@ -1026,30 +1061,39 @@ class CodexWatcherApp(ctk.CTk):
             command=self._clear_history,
         ).pack(side="right")
 
-        self.history_box = ctk.CTkTextbox(
+        self.history_scroll = ctk.CTkScrollableFrame(
             self.sub_today,
-            height=120,
-            fg_color=IOS_INSET,
-            text_color=IOS_TEXT_SOFT,
-            font=self._font(11, family="Consolas"),
-            corner_radius=12,
-            wrap="word",
+            fg_color="transparent",
+            corner_radius=0,
+            scrollbar_button_color="#2C2C2E",
+            scrollbar_button_hover_color="#48484A",
         )
-        self.history_box.pack(fill="both", expand=True, padx=10, pady=(10, 4))
-        self.history_box.configure(state="disabled")
+        self.history_scroll.pack(fill="both", expand=True, padx=6, pady=(6, 2))
 
-        # Subview 2: Live Logs
+        # Subview 2: Live Logs (color-coded, copy button, no horizontal scrollbar)
         self.sub_log = ctk.CTkFrame(self.hist_body, fg_color=IOS_CARD, corner_radius=16, border_width=1, border_color=IOS_SEP)
         log_bar = ctk.CTkFrame(self.sub_log, fg_color="transparent")
         log_bar.pack(fill="x", side="bottom", padx=10, pady=(4, 10))
+        ctk.CTkButton(
+            log_bar,
+            text="Sao chép",
+            width=92,
+            height=30,
+            corner_radius=15,
+            fg_color=IOS_ELEVATED,
+            hover_color=IOS_HOVER,
+            font=self._font(11, "bold"),
+            command=self._copy_log,
+        ).pack(side="left")
         ctk.CTkButton(
             log_bar,
             text="Xóa nhật ký",
             width=102,
             height=30,
             corner_radius=15,
-            fg_color=IOS_ELEVATED,
-            hover_color=IOS_HOVER,
+            fg_color="#3A1D1D",
+            hover_color="#522626",
+            text_color=IOS_RED,
             font=self._font(11, "bold"),
             command=self._clear_log,
         ).pack(side="right")
@@ -1063,21 +1107,31 @@ class CodexWatcherApp(ctk.CTk):
             corner_radius=12,
             wrap="word",
         )
+        _style_textbox_ios(self.log_box)
+        try:
+            self.log_box._textbox.tag_config("ok", foreground=IOS_GREEN)
+            self.log_box._textbox.tag_config("warn", foreground=IOS_AMBER)
+            self.log_box._textbox.tag_config("err", foreground=IOS_RED)
+            self.log_box._textbox.tag_config("info", foreground="#CBD5E1")
+        except Exception:
+            pass
         self.log_box.pack(fill="both", expand=True, padx=10, pady=(10, 4))
         self.log_box.configure(state="disabled")
 
         # Subview 3: OCR Diagnostics
         self.sub_diag = ctk.CTkFrame(self.hist_body, fg_color=IOS_CARD, corner_radius=16, border_width=1, border_color=IOS_SEP)
+        diag_meta_card = ctk.CTkFrame(self.sub_diag, fg_color=IOS_INSET, corner_radius=12, border_width=1, border_color="#262629")
+        diag_meta_card.pack(fill="x", side="top", padx=10, pady=(10, 4))
         self.diag_meta_lbl = ctk.CTkLabel(
-            self.sub_diag,
+            diag_meta_card,
             text="Chưa có dữ liệu quét OCR.",
             font=self._font(11),
             text_color=IOS_TEXT_SOFT,
             justify="left",
             anchor="w",
-            wraplength=346,
+            wraplength=330,
         )
-        self.diag_meta_lbl.pack(fill="x", side="top", padx=12, pady=(10, 4))
+        self.diag_meta_lbl.pack(fill="x", padx=10, pady=8)
 
         diag_bar = ctk.CTkFrame(self.sub_diag, fg_color="transparent")
         diag_bar.pack(fill="x", side="bottom", padx=10, pady=(4, 10))
@@ -1101,6 +1155,7 @@ class CodexWatcherApp(ctk.CTk):
             corner_radius=12,
             wrap="word",
         )
+        _style_textbox_ios(self.diag_box)
         self.diag_box.pack(fill="both", expand=True, padx=10, pady=(2, 4))
         self.diag_box.configure(state="disabled")
 
@@ -1135,7 +1190,13 @@ class CodexWatcherApp(ctk.CTk):
         self.save_status_lbl = ctk.CTkLabel(hdr, text="Tự động lưu ✓", font=self._font(10, "bold"), text_color=IOS_GREEN)
         self.save_status_lbl.pack(side="right", pady=(4, 0))
 
-        scroll = ctk.CTkScrollableFrame(page, fg_color=IOS_BG, corner_radius=0)
+        scroll = ctk.CTkScrollableFrame(
+            page,
+            fg_color=IOS_BG,
+            corner_radius=0,
+            scrollbar_button_color="#2C2C2E",
+            scrollbar_button_hover_color="#48484A",
+        )
         scroll.pack(fill="both", expand=True, padx=8, pady=(0, 4))
 
         # Section 1: THIẾT LẬP CHÍNH
@@ -1182,7 +1243,7 @@ class CodexWatcherApp(ctk.CTk):
         self.send_method_seg.pack(fill="x", padx=12, pady=(0, 3))
         ctk.CTkLabel(
             c_main,
-            text="Tự động: ưu tiên CLI ngầm khi không khóa, đang mở sẽ fallback GUI.",
+            text="Tự động: ưu tiên gửi ngầm CLI khi đóng Codex, tự dùng giao diện nếu Codex đang mở.",
             font=self._font(10),
             text_color=IOS_MUTED,
             wraplength=332,
@@ -1289,6 +1350,7 @@ class CodexWatcherApp(ctk.CTk):
         self.max_wait_entry = self._add_labeled_entry(num_grid, "Chờ tối đa (phút)", 1, 1)
         self.max_retries_entry = self._add_labeled_entry(num_grid, "Số phiên tối đa (0=∞)", 2, 0)
         self.verify_wait_entry = self._add_labeled_entry(num_grid, "Chờ xác nhận (giây)", 2, 1)
+        self.idle_off_entry = self._add_labeled_entry(num_grid, "Tắt màn sau rỗi (giây)", 3, 0)
 
         # Advanced group B: CLI & Utilities switches
         self._add_section_header(self.advanced_body, "TÙY CHỌN CLI & TIỆN ÍCH")
@@ -1314,7 +1376,7 @@ class CodexWatcherApp(ctk.CTk):
         self._add_ios_switch_row(c_util, "Tự mở Codex khi khởi chạy", self.auto_open_var, add_sep=True)
         self._add_ios_switch_row(c_util, "Thu nhỏ xuống khay hệ thống", self.tray_var, add_sep=True)
         self._add_ios_switch_row(c_util, "Thông báo Windows + Âm báo", self.notify_var, add_sep=True)
-        self._add_ios_switch_row(c_util, "Tự thu nhỏ khi chụp mss", self.auto_min_var, add_sep=True)
+        self._add_ios_switch_row(c_util, "Tự ẩn cửa sổ khi chụp màn hình", self.auto_min_var, add_sep=True)
         self._add_ios_switch_row(c_util, "Tự làm mới Codex khi treo (Ctrl+R)", self.auto_recover_var, add_sep=True)
         self._add_ios_switch_row(c_util, "Kiểm tra mạng trước khi gửi lệnh", self.check_net_var, add_sep=True)
         self._add_ios_switch_row(c_util, "Lưu hộp đen chẩn đoán khi lỗi", self.save_diag_var, add_sep=False)
@@ -1379,16 +1441,7 @@ class CodexWatcherApp(ctk.CTk):
             command=self._browse_codex_exe,
         ).pack(side="right")
 
-        ctk.CTkButton(
-            scroll,
-            text="Lưu tất cả cài đặt",
-            height=40,
-            corner_radius=20,
-            fg_color=IOS_BLUE,
-            hover_color=IOS_BLUE_HOVER,
-            font=self._font(13, "bold"),
-            command=self._save_config_from_widgets,
-        ).pack(fill="x", padx=6, pady=(10, 12))
+        ctk.CTkFrame(scroll, fg_color="transparent", height=10).pack()
 
         return page
 
@@ -1453,7 +1506,7 @@ class CodexWatcherApp(ctk.CTk):
         updated = cw.apply_preset_to_config(self.config_data, preset_name)
         self.config_data.update(updated)
         self._load_config_into_widgets()
-        self._save_config_from_widgets()
+        self._save_config_from_widgets(silent_toast=True)
         if not self.smoke_test:
             self._show_toast(f"Đã bật chế độ {preset_name} ✓", IOS_BLUE)
 
@@ -1467,6 +1520,19 @@ class CodexWatcherApp(ctk.CTk):
             self.home_preset_seg.set("")
             self.settings_preset_seg.set("")
 
+    @staticmethod
+    def _set_entry_value(entry: ctk.CTkEntry, value: str) -> None:
+        if value:
+            entry.delete(0, "end")
+            entry.insert(0, value)
+        else:
+            if entry.get():
+                entry.delete(0, "end")
+            try:
+                entry._activate_placeholder()
+            except Exception:
+                pass
+
     def _load_config_into_widgets(self) -> None:
         c = self.config_data
         app_val = str(c.get("target_app", "Codex"))
@@ -1474,10 +1540,8 @@ class CodexWatcherApp(ctk.CTk):
             app_val = "Codex"
         self.target_app_var.set(app_val)
         self.target_menu.set(app_val)
-        self.custom_title_entry.delete(0, "end")
-        self.custom_title_entry.insert(0, str(c.get("custom_window_title", "")))
-        self.target_chat_entry.delete(0, "end")
-        self.target_chat_entry.insert(0, str(c.get("target_chat_name", "")))
+        self._set_entry_value(self.custom_title_entry, str(c.get("custom_window_title", "")))
+        self._set_entry_value(self.target_chat_entry, str(c.get("target_chat_name", "")))
 
         self.prompt_entry.delete("1.0", "end")
         self.prompt_entry.insert("1.0", str(c.get("resume_prompt", cw.DEFAULT_CONFIG["resume_prompt"])))
@@ -1490,6 +1554,7 @@ class CodexWatcherApp(ctk.CTk):
             (self.max_wait_entry, int(c.get("max_unlock_wait_minutes", 45))),
             (self.max_retries_entry, int(c.get("max_retries", 10))),
             (self.verify_wait_entry, int(c.get("verify_wait_seconds", 9))),
+            (self.idle_off_entry, int(c.get("force_display_off_idle_seconds", 180))),
         ]:
             ent.delete(0, "end")
             ent.insert(0, str(val))
@@ -1516,8 +1581,7 @@ class CodexWatcherApp(ctk.CTk):
         t_act = str(c.get("timeout_power_action", "none")).strip().lower()
         self.timeout_action_seg.set({"none": "Không", "sleep": "Ngủ S3", "shutdown": "Tắt máy"}.get(t_act, "Không"))
         self.auto_open_var.set(bool(c.get("auto_open_codex_on_startup", True)))
-        self.codex_exe_entry.delete(0, "end")
-        self.codex_exe_entry.insert(0, str(c.get("codex_exe_path", "")))
+        self._set_entry_value(self.codex_exe_entry, str(c.get("codex_exe_path", "")))
         self.notify_var.set(bool(c.get("enable_notifications", True)))
         self.auto_min_var.set(bool(c.get("auto_minimize_before_ocr", True)))
         self.auto_recover_var.set(bool(c.get("auto_recover_frozen_codex", True)))
@@ -1532,11 +1596,10 @@ class CodexWatcherApp(ctk.CTk):
         self._save_config_from_widgets()
 
     def _pick_target_chat(self, name: str, thread_id: str = "") -> None:
-        self.target_chat_entry.delete(0, "end")
-        if name:
-            self.target_chat_entry.insert(0, name)
+        self._set_entry_value(self.target_chat_entry, name)
         self.config_data["target_thread_id"] = (thread_id or "").strip()
-        self._save_config_from_widgets()
+        self._save_config_from_widgets(silent_toast=True)
+        self._refresh_recent_threads_ui()
         if not self.smoke_test:
             self._show_toast("Đã ghim đoạn chat ✓" if name else "Đã chuyển về chat đang mở", IOS_BLUE)
 
@@ -1552,9 +1615,11 @@ class CodexWatcherApp(ctk.CTk):
                 text_color=IOS_MUTED,
             ).pack(anchor="w", pady=2)
             return
+        sel_tid = str(self.config_data.get("target_thread_id") or "").strip()
         for th in threads:
             lbl = th["label"]
             tid = str(th.get("id") or "")
+            is_active = bool(sel_tid and tid == sel_tid) or (not sel_tid and bool(th.get("is_pinned")))
             tags = ""
             if th.get("is_pinned"):
                 tags += "[Ghim] "
@@ -1566,10 +1631,12 @@ class CodexWatcherApp(ctk.CTk):
                 text=f"{tags}{short}  ({th['updated_str']})",
                 height=26,
                 corner_radius=9,
-                fg_color=IOS_INSET,
-                hover_color=IOS_ELEVATED,
-                text_color=IOS_TEXT_SOFT,
-                font=self._font(10),
+                fg_color="#122133" if is_active else IOS_INSET,
+                hover_color="#1A2F47" if is_active else IOS_ELEVATED,
+                border_width=1 if is_active else 0,
+                border_color=IOS_BLUE if is_active else IOS_INSET,
+                text_color=IOS_TEXT if is_active else IOS_TEXT_SOFT,
+                font=self._font(10, "bold" if is_active else "normal"),
                 anchor="w",
                 command=lambda n=lbl, t=tid: self._pick_target_chat(n, t),
             ).pack(fill="x", pady=2)
@@ -1579,28 +1646,12 @@ class CodexWatcherApp(ctk.CTk):
             self._preflight_win.lift()
             return
         win = ctk.CTkToplevel(self)
+        win.withdraw()
         self._preflight_win = win
         win.title("Kiểm tra trước khi treo máy")
         win.configure(fg_color=IOS_BG)
-        win.geometry("420x540")
+        dw, dh = 420, 540
         win.transient(self)
-
-        def _apply_dark_chrome() -> None:
-            if not win.winfo_exists():
-                return
-            try:
-                if ICON_ICO_PATH.exists():
-                    win.iconbitmap(str(ICON_ICO_PATH))
-            except Exception:
-                pass
-            try:
-                hwnd = ctypes.windll.user32.GetParent(win.winfo_id()) or win.winfo_id()
-                val = ctypes.c_int(1)
-                ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(val), ctypes.sizeof(val))
-            except Exception:
-                pass
-
-        win.after(220, _apply_dark_chrome)
 
         hdr = ctk.CTkFrame(win, fg_color="transparent")
         hdr.pack(fill="x", padx=16, pady=(14, 6))
@@ -1608,7 +1659,13 @@ class CodexWatcherApp(ctk.CTk):
         score_lbl = ctk.CTkLabel(hdr, text="Đang kiểm tra 8 tiêu chí...", font=self._font(12, "bold"), text_color=IOS_BLUE)
         score_lbl.pack(anchor="w", pady=(2, 0))
 
-        body = ctk.CTkScrollableFrame(win, fg_color=IOS_BG, corner_radius=0)
+        body = ctk.CTkScrollableFrame(
+            win,
+            fg_color=IOS_BG,
+            corner_radius=0,
+            scrollbar_button_color="#2C2C2E",
+            scrollbar_button_hover_color="#48484A",
+        )
         body.pack(fill="both", expand=True, padx=12, pady=(4, 8))
 
         def _populate(results: list[dict[str, str]]) -> None:
@@ -1639,18 +1696,31 @@ class CodexWatcherApp(ctk.CTk):
                     txt_col, text=item.get("detail", ""), font=self._font(11), text_color=IOS_SUB, anchor="w", wraplength=310, justify="left"
                 ).pack(fill="x")
 
+        pf_queue: queue.Queue[list[dict[str, str]]] = queue.Queue()
+
+        def _poll_result() -> None:
+            if not win.winfo_exists():
+                return
+            try:
+                res = pf_queue.get_nowait()
+            except queue.Empty:
+                win.after(80, _poll_result)
+                return
+            _populate(res)
+
         def _run_async() -> None:
             score_lbl.configure(text="Đang kiểm tra 8 tiêu chí...", text_color=IOS_BLUE)
+            cfg_snapshot = dict(self.config_data)
 
             def _bg() -> None:
-                res = cw.run_preflight_check(self.config_data)
                 try:
-                    if win.winfo_exists():
-                        win.after(0, lambda r=res: _populate(r))
-                except Exception:
-                    pass
+                    res = cw.run_preflight_check(cfg_snapshot)
+                except Exception as e:
+                    res = [{"name": "Lỗi kiểm tra", "level": "fail", "detail": str(e)}]
+                pf_queue.put(res)
 
             threading.Thread(target=_bg, daemon=True).start()
+            win.after(80, _poll_result)
 
         btn_bar = ctk.CTkFrame(win, fg_color="transparent")
         btn_bar.pack(fill="x", padx=16, pady=(0, 12))
@@ -1663,6 +1733,18 @@ class CodexWatcherApp(ctk.CTk):
             btn_bar, text="Đóng", height=34, corner_radius=17, fg_color=IOS_ELEVATED, hover_color=IOS_HOVER, font=self._font(12, "bold"), command=win.destroy
         ).grid(row=0, column=1, padx=(5, 0), sticky="ew")
 
+        # Center dialog over main window and apply dark titlebar BEFORE showing
+        try:
+            self.update_idletasks()
+            px = self.winfo_rootx() + max(0, (self.winfo_width() - dw) // 2)
+            py = self.winfo_rooty() + max(0, (self.winfo_height() - dh) // 2)
+            win.geometry(f"{dw}x{dh}+{max(8, px)}+{max(8, py)}")
+        except Exception:
+            win.geometry(f"{dw}x{dh}")
+        win.update_idletasks()
+        _apply_window_dark_chrome(win)
+        win.deiconify()
+        win.after(220, lambda: _apply_window_dark_chrome(win) if win.winfo_exists() else None)
         _run_async()
 
     def _update_prompt_count(self) -> None:
@@ -1703,7 +1785,7 @@ class CodexWatcherApp(ctk.CTk):
         except Exception:
             return default
 
-    def _save_config_from_widgets(self) -> None:
+    def _save_config_from_widgets(self, silent_toast: bool = False) -> None:
         c = self.config_data
         c["target_app"] = self.target_app_var.get()
         c["custom_window_title"] = self.custom_title_entry.get().strip()
@@ -1717,6 +1799,7 @@ class CodexWatcherApp(ctk.CTk):
         c["max_unlock_wait_minutes"] = self._parse_int(self.max_wait_entry, 45, 1)
         c["max_retries"] = self._parse_int(self.max_retries_entry, 10, 0)
         c["verify_wait_seconds"] = self._parse_int(self.verify_wait_entry, 9, 3)
+        c["force_display_off_idle_seconds"] = self._parse_int(self.idle_off_entry, 180, 30)
         c["minimize_to_tray"] = bool(self.tray_var.get())
         c["enable_local_quota_telemetry"] = bool(self.local_telemetry_var.get())
         c["send_method"] = {"Tự động": "auto", "Chỉ CLI": "cli_only", "Chỉ GUI": "gui_only"}.get(
@@ -1757,7 +1840,7 @@ class CodexWatcherApp(ctk.CTk):
         self._update_prompt_count()
         self._sync_preset_highlight()
         self.save_status_lbl.configure(text=f"Đã lưu ✓ {datetime.datetime.now().strftime('%H:%M:%S')}")
-        if not self.smoke_test:
+        if not self.smoke_test and not silent_toast:
             self._show_toast("Đã lưu ✓", IOS_GREEN)
 
     def _on_target_app_changed(self, value: str) -> None:
@@ -1789,6 +1872,24 @@ class CodexWatcherApp(ctk.CTk):
         if chat:
             short_chat = chat if len(chat) <= 18 else (chat[:15] + "...")
             self.target_badge.configure(text=f"{app} • Chat: {short_chat}")
+        elif app.lower() == "codex":
+            pinned_lbl = ""
+            try:
+                ov = str(self.config_data.get("codex_state_dir") or "").strip()
+                cdir = Path(ov) if ov else (Path.home() / ".codex")
+                pids = cw.get_codex_pinned_thread_ids(cdir)
+                if pids:
+                    for th in cw.list_recent_codex_threads(self.config_data, limit=15):
+                        if th["id"] == pids[0]:
+                            pinned_lbl = th["label"]
+                            break
+            except Exception:
+                pinned_lbl = ""
+            if pinned_lbl:
+                sp = pinned_lbl if len(pinned_lbl) <= 15 else (pinned_lbl[:12] + "...")
+                self.target_badge.configure(text=f"{app} • Ghim: {sp}")
+            else:
+                self.target_badge.configure(text=f"{app} • {mode_short}")
         else:
             self.target_badge.configure(text=f"{app} • {mode_short}")
         self.focus_btn.configure(text=f"Mở {app}")
@@ -1878,26 +1979,106 @@ class CodexWatcherApp(ctk.CTk):
     def _append_log_line(self, level: str, msg: str) -> None:
         ts = datetime.datetime.now().strftime("%H:%M:%S")
         line = f"[{ts}] {msg}\n"
+        low = (level or "").upper()
+        if low == "ERROR":
+            tag = "err"
+        elif low == "WARNING":
+            tag = "warn"
+        elif "THÀNH CÔNG" in msg or "✓" in msg:
+            tag = "ok"
+        else:
+            tag = "info"
         self.log_box.configure(state="normal")
-        self.log_box.insert("end", line)
+        try:
+            self.log_box._textbox.insert("end", line, tag)
+        except Exception:
+            self.log_box.insert("end", line)
         lines = int(self.log_box.index("end-1c").split(".")[0])
         if lines > 400:
             self.log_box.delete("1.0", f"{lines - 350}.0")
         self.log_box.see("end")
         self.log_box.configure(state="disabled")
 
+    def _copy_log(self) -> None:
+        txt = self.log_box.get("1.0", "end").strip()
+        if not txt:
+            return
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(txt)
+            self._show_toast("Đã sao chép nhật ký ✓", IOS_BLUE)
+        except Exception:
+            pass
+
     def _clear_log(self) -> None:
         self.log_box.configure(state="normal")
         self.log_box.delete("1.0", "end")
         self.log_box.configure(state="disabled")
 
+    def _render_history_card(self, parent: Any, rec: dict[str, Any], show_date: bool = False) -> None:
+        status = str(rec.get("status") or "—")
+        if "THÀNH CÔNG" in status:
+            dot_col, bg_col = IOS_GREEN, "#112217"
+        elif "TIMEOUT" in status or "LỖI" in status:
+            dot_col, bg_col = IOS_RED, "#2E1515"
+        else:
+            dot_col, bg_col = IOS_AMBER, "#2B2210"
+
+        card = ctk.CTkFrame(parent, fg_color=IOS_INSET, corner_radius=12, border_width=1, border_color="#262629")
+        card.pack(fill="x", padx=4, pady=3)
+
+        top = ctk.CTkFrame(card, fg_color="transparent")
+        top.pack(fill="x", padx=10, pady=(7, 2))
+        badge = ctk.CTkFrame(top, fg_color=bg_col, corner_radius=8)
+        badge.pack(side="left")
+        ctk.CTkLabel(badge, text=f"● {status}", font=self._font(10, "bold"), text_color=dot_col).pack(padx=7, pady=1)
+
+        ts_lbl = str(rec.get("date") or "")[5:].replace("-", "/") + " " if show_date else ""
+        ctk.CTkLabel(
+            top,
+            text=f"{ts_lbl}{rec.get('time', '—')}",
+            font=self._font(10, "bold", family="Consolas"),
+            text_color=IOS_SUB,
+        ).pack(side="right")
+
+        ctk.CTkLabel(
+            card,
+            text=f"{rec.get('target_app', 'Codex')}  •  Hồi {rec.get('reset_time', '—')} → Gửi {rec.get('wake_time', '—')}  •  {rec.get('attempts', 0)} lần",
+            font=self._font(10),
+            text_color=IOS_TEXT_SOFT,
+            anchor="w",
+        ).pack(fill="x", padx=10, pady=(0, 1))
+
+        note = str(rec.get("note") or "").replace("\n", " ").strip()
+        if note:
+            short = note if len(note) <= 58 else (note[:55] + "...")
+            ctk.CTkLabel(card, text=short, font=self._font(10), text_color=IOS_MUTED, anchor="w").pack(
+                fill="x", padx=10, pady=(0, 6)
+            )
+        else:
+            ctk.CTkFrame(card, fg_color="transparent", height=5).pack()
+
     def _refresh_history_view(self) -> None:
         today_records = self.engine.history.get_today_records()
         all_records = self.engine.history.get_all_records()
-        self.history_box.configure(state="normal")
-        self.history_box.delete("1.0", "end")
+        for child in self.history_scroll.winfo_children():
+            child.destroy()
+
         if not today_records:
-            self.history_box.insert("end", "Chưa có lần hồi quota & gửi lệnh nào trong ngày hôm nay.\n")
+            empty = ctk.CTkFrame(self.history_scroll, fg_color=IOS_INSET, corner_radius=12, border_width=1, border_color="#262629")
+            empty.pack(fill="x", padx=4, pady=(4, 6))
+            ctk.CTkLabel(
+                empty,
+                text="Hôm nay chưa có phiên tự gửi nào",
+                font=self._font(12, "bold"),
+                text_color=IOS_TEXT_SOFT,
+            ).pack(anchor="w", padx=12, pady=(10, 2))
+            ctk.CTkLabel(
+                empty,
+                text="Khi đến giờ hồi quota, từng phiên sẽ hiển thị dạng thẻ tại đây.",
+                font=self._font(10),
+                text_color=IOS_SUB,
+            ).pack(anchor="w", padx=12, pady=(0, 10))
             self.recent_title_lbl.configure(text="Chưa có phiên hồi quota nào hôm nay")
             self.recent_sub_lbl.configure(text="Mọi lần tự động gửi lệnh thành công sẽ hiển thị tại đây.")
         else:
@@ -1908,20 +2089,29 @@ class CodexWatcherApp(ctk.CTk):
             self.recent_sub_lbl.configure(
                 text=f"Hồi {latest.get('reset_time')} → Gửi {latest.get('wake_time')} • {latest.get('attempts')} lần thử"
             )
-            self.history_box.insert("end", f"HÔM NAY ({len(today_records)} phiên)\n" + "─" * 34 + "\n\n")
-            for idx, r in enumerate(reversed(today_records), start=1):
-                note = str(r.get("note", ""))
-                if len(note) > 120:
-                    note = note[:117] + "..."
-                self.history_box.insert(
-                    "end",
-                    f"{idx:02d}. [{r.get('time')}] {r.get('target_app')}  •  {r.get('status')}\n"
-                    f"    Hồi: {r.get('reset_time')} → Gửi: {r.get('wake_time')} ({r.get('attempts')} lần thử)\n"
-                    f"    {note}\n\n",
-                )
-        if len(all_records) > len(today_records):
-            self.history_box.insert("end", f"(Tổng lưu trữ nhiều ngày: {len(all_records)} bản ghi)\n")
-        self.history_box.configure(state="disabled")
+            ctk.CTkLabel(
+                self.history_scroll,
+                text=f"HÔM NAY ({len(today_records)} PHIÊN)",
+                font=self._font(10, "bold"),
+                text_color=IOS_SUB,
+                anchor="w",
+            ).pack(fill="x", padx=8, pady=(2, 2))
+            for r in reversed(today_records):
+                self._render_history_card(self.history_scroll, r, show_date=False)
+
+        today_str = datetime.date.today().isoformat()
+        past_records = [r for r in all_records if r.get("date") != today_str]
+        if past_records:
+            ctk.CTkLabel(
+                self.history_scroll,
+                text=f"CÁC NGÀY TRƯỚC ({len(past_records)})",
+                font=self._font(10, "bold"),
+                text_color=IOS_SUB,
+                anchor="w",
+            ).pack(fill="x", padx=8, pady=(8, 2))
+            for r in reversed(past_records[-10:]):
+                self._render_history_card(self.history_scroll, r, show_date=True)
+
         self._update_counter_label(self.engine.success_count)
 
     def _clear_history(self) -> None:

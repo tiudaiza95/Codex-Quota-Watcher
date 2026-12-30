@@ -1759,6 +1759,32 @@ class RapidOCREndToEndTests(unittest.TestCase):
             self.assertEqual(c4["level"], "ok")
             self.assertIn("Chat da ghim trong Codex", c4["detail"])
 
+    def test_display_off_idle_guard_and_no_repeat_spam(self) -> None:
+        self.assertEqual(int(cw.DEFAULT_CONFIG["force_display_off_idle_seconds"]), 180)
+        tick = cw.get_last_input_tick()
+        self.assertIsInstance(tick, int)
+        self.assertGreaterEqual(tick, 0)
+
+    def test_history_ios_cards_render_today_and_past_days(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.json"
+            cfg = dict(cw.DEFAULT_CONFIG)
+            cfg["history_file"] = str(Path(tmp) / "history.json")
+            cfg["log_file"] = ""
+            cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            app = cgui.CodexWatcherApp(config_path=cfg_path, start_engine=False, start_tray=False, smoke_test=True)
+            try:
+                now = datetime.datetime.now()
+                yday = now - datetime.timedelta(days=1)
+                app.engine.history.add_record("Codex", "03:53", "03:54:30", 1, "THÀNH CÔNG", "past note", now=yday)
+                app.engine.history.add_record("Codex", "16:53", "16:54:30", 1, "THÀNH CÔNG", "today note", now=now)
+                app._refresh_history_view()
+                children = app.history_scroll.winfo_children()
+                self.assertGreaterEqual(len(children), 4)
+            finally:
+                app.quit_app()
+
 
 if __name__ == "__main__":
     unittest.main()

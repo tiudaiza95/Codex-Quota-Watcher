@@ -82,6 +82,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "allow_display_off_while_waiting": True,
     "keep_display_on": False,
     "force_display_off_in_countdown": True,
+    "force_display_off_idle_seconds": 180,
     "eco_power_plan_in_countdown": True,
     "s3_sleep_wake_in_countdown": False,
     "s3_sleep_min_wait_minutes": 15,
@@ -1047,6 +1048,18 @@ def compute_wake_time(
 
 class LASTINPUTINFO(ctypes.Structure):
     _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
+
+
+def get_last_input_tick() -> int:
+    """Return raw Windows GetLastInputInfo tick (dwTime) for change-detection."""
+    try:
+        lii = LASTINPUTINFO()
+        lii.cbSize = ctypes.sizeof(LASTINPUTINFO)
+        if not user32.GetLastInputInfo(ctypes.byref(lii)):
+            return 0
+        return int(lii.dwTime)
+    except Exception:
+        return 0
 
 
 def get_user_idle_seconds() -> float:
@@ -5086,7 +5099,8 @@ class WatcherEngine:
                 canceled_by_telemetry = False
                 eco_entered = False
                 s3_slept_this_cycle = False
-                last_monitor_off_ts = 0.0
+                monitor_off_input_tick: int | None = None
+                active_buffer_s = buffer_seconds
                 last_live_refresh = time.monotonic()
                 try:
                     while not self._stop_event.is_set():
@@ -5095,9 +5109,21 @@ class WatcherEngine:
                         if self._scan_now_event.is_set():
                             self._scan_now_event.clear()
                             self._run_immediate_scan(ocr_backend)
+                        cur_cfg = self._get_cfg()
+                        cfg_buf = max(0, int(cur_cfg.get("buffer_seconds", buffer_seconds)))
+                        if reset_dt is not None and cfg_buf != active_buffer_s:
+                            active_buffer_s = cfg_buf
+                            buffer_seconds = cfg_buf
+                            wake_dt = reset_dt + datetime.timedelta(seconds=cfg_buf)
+                            wake_str = wake_dt.strftime("%H:%M:%S")
+                            self._log("INFO", f"Đã cập nhật buffer mới (+{cfg_buf}s) -> hẹn gửi lúc {wake_str}.")
+                        if not cur_cfg.get("eco_power_plan_in_countdown", True) and self.power_plan.saved_guid:
+                            ok_r, msg_r = self.power_plan.restore_original_plan()
+                            eco_entered = False
+                            if msg_r:
+                                self._log("INFO" if ok_r else "WARNING", msg_r)
                         if time.monotonic() - last_live_refresh >= 15.0:
                             last_live_refresh = time.monotonic()
-                            cur_cfg = self._get_cfg()
                             qsnap_live = self._refresh_local_quota(cur_cfg)
                             if is_preemptive_threshold:
                                 if should_cancel_preemptive_countdown(qsnap_live, cur_cfg):
@@ -5111,7 +5137,6 @@ class WatcherEngine:
                         if rem <= 0:
                             break
 
-                        cur_cfg = self._get_cfg()
                         if not self.dry_run and rem > 120:
                             if not eco_entered and cur_cfg.get("eco_power_plan_in_countdown", True):
                                 eco_entered = True
@@ -5149,17 +5174,19 @@ class WatcherEngine:
                                             self._sleep_interruptible(2.0, break_on_pause=False)
                                     continue
 
+                            idle_off_s = max(30, int(cur_cfg.get("force_display_off_idle_seconds", 180)))
+                            cur_tick = get_last_input_tick()
                             if (
                                 cur_cfg.get("allow_display_off_while_waiting", True)
                                 and cur_cfg.get("force_display_off_in_countdown", True)
-                                and get_user_idle_seconds() >= 25.0
-                                and (time.monotonic() - last_monitor_off_ts) >= 300.0
+                                and get_user_idle_seconds() >= idle_off_s
+                                and cur_tick != monitor_off_input_tick
                             ):
-                                last_monitor_off_ts = time.monotonic()
                                 if self.keep_awake.turn_off_monitor_now():
+                                    monitor_off_input_tick = cur_tick
                                     self._log(
                                         "INFO",
-                                        "Đã ép tắt màn hình để tiết kiệm điện (SC_MONITORPOWER).",
+                                        f"Máy rỗi {idle_off_s}s -> đã ép tắt màn hình để tiết kiệm điện (SC_MONITORPOWER).",
                                     )
 
                         if (

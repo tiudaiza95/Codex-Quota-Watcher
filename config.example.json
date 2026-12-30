@@ -37,6 +37,7 @@
   "allow_display_off_while_waiting": true,
   "keep_display_on": false,
   "force_display_off_in_countdown": true,
+  "force_display_off_idle_seconds": 180,
   "eco_power_plan_in_countdown": true,
   "s3_sleep_wake_in_countdown": false,
   "s3_sleep_min_wait_minutes": 15,
