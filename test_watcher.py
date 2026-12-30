@@ -915,6 +915,8 @@ class RapidOCREndToEndTests(unittest.TestCase):
             cfg = dict(
                 cw.DEFAULT_CONFIG,
                 history_file=str(Path(tmp) / "h.json"),
+                codex_state_dir=str(Path(tmp) / "empty_codex"),
+                send_method="gui_only",
                 auto_open_codex_on_startup=True,
                 target_chat_name="",
             )
@@ -1712,6 +1714,50 @@ class RapidOCREndToEndTests(unittest.TestCase):
         h3 = cgui.acquire_single_instance_mutex(name=mname, focus_existing=False)
         self.assertIsNotNone(h3)
         ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(h3))
+
+    def test_codex_desktop_pinned_thread_auto_detected_in_preflight_and_resolver(self) -> None:
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            codex_dir = Path(tmp) / ".codex"
+            codex_dir.mkdir(parents=True)
+
+            db = codex_dir / "state_5.sqlite"
+            con = sqlite3.connect(str(db))
+            con.execute(
+                "CREATE TABLE threads (id TEXT, name TEXT, title TEXT, first_user_message TEXT, "
+                "source TEXT, archived INTEGER, updated_at INTEGER, cwd TEXT, approval_mode TEXT, sandbox_policy TEXT)"
+            )
+            con.execute(
+                "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ("t1", "Chat moi nhat", "", "", "vscode", 0, 1798620000, r"C:\a", "never", '{"type":"disabled"}'),
+            )
+            con.execute(
+                "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ("t2", "Chat da ghim trong Codex", "", "", "vscode", 0, 1798610000, r"C:\b", "never", '{"type":"disabled"}'),
+            )
+            con.commit()
+            con.close()
+
+            gs = codex_dir / ".codex-global-state.sqlite"
+            gcon = sqlite3.connect(str(gs))
+            gcon.execute("CREATE TABLE settings (scope TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (scope, key))")
+            gcon.execute("INSERT INTO settings VALUES ('global', 'pinned-thread-ids', ?)", (json.dumps(["t2"]),))
+            gcon.commit()
+            gcon.close()
+
+            self.assertEqual(cw.get_codex_pinned_thread_ids(codex_dir), ["t2"])
+            cfg = dict(cw.DEFAULT_CONFIG, codex_state_dir=str(codex_dir), target_chat_name="", target_thread_id="")
+            resolved = cw.resolve_target_codex_thread(cfg)
+            self.assertIsNotNone(resolved)
+            self.assertEqual(resolved["id"], "t2")
+            self.assertTrue(resolved["is_pinned"])
+
+            with mock.patch("codex_quota_watcher.check_internet_connection", return_value=True):
+                checks = cw.run_preflight_check(cfg)
+            c4 = next(c for c in checks if c["name"].startswith("4."))
+            self.assertEqual(c4["level"], "ok")
+            self.assertIn("Chat da ghim trong Codex", c4["detail"])
 
 
 if __name__ == "__main__":

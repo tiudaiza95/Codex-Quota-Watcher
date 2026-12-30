@@ -1476,6 +1476,67 @@ def get_actively_locked_thread_ids(codex_dir: Path) -> list[str]:
     return out
 
 
+def get_codex_pinned_thread_ids(codex_dir: Path) -> list[str]:
+    """Read thread IDs pinned in Codex Desktop UI from .codex-global-state.sqlite (read-only)."""
+    ordered: list[str] = []
+    seen: set[str] = set()
+
+    def _add_id(val: Any) -> None:
+        s = str(val or "").strip()
+        if s and s not in seen:
+            seen.add(s)
+            ordered.append(s)
+
+    gs_path = codex_dir / ".codex-global-state.sqlite"
+    if gs_path.exists():
+        con: sqlite3.Connection | None = None
+        try:
+            uri = f"file:{gs_path.as_posix()}?mode=ro"
+            con = sqlite3.connect(uri, uri=True, timeout=0.5)
+            rows = con.execute(
+                "SELECT value FROM settings WHERE key IN ('pinned-thread-ids', 'app-server-pinned-thread-order-v1')"
+            ).fetchall()
+            for (raw_val,) in rows:
+                try:
+                    parsed = json.loads(str(raw_val or "[]"))
+                except Exception:
+                    continue
+                if isinstance(parsed, list):
+                    for item in parsed:
+                        _add_id(item)
+        except Exception:
+            pass
+        finally:
+            if con is not None:
+                try:
+                    con.close()
+                except Exception:
+                    pass
+
+    if not ordered:
+        db_path = codex_dir / "state_5.sqlite"
+        if db_path.exists():
+            con2: sqlite3.Connection | None = None
+            try:
+                uri2 = f"file:{db_path.as_posix()}?mode=ro"
+                con2 = sqlite3.connect(uri2, uri=True, timeout=0.5)
+                cols = {str(r[1]) for r in con2.execute("PRAGMA table_info(threads)").fetchall()}
+                if "is_pinned" in cols and "id" in cols:
+                    for (tid,) in con2.execute(
+                        "SELECT id FROM threads WHERE COALESCE(is_pinned, 0) = 1 ORDER BY updated_at DESC"
+                    ).fetchall():
+                        _add_id(tid)
+            except Exception:
+                pass
+            finally:
+                if con2 is not None:
+                    try:
+                        con2.close()
+                    except Exception:
+                        pass
+    return ordered
+
+
 def list_recent_codex_threads(config: dict[str, Any], limit: int = 6) -> list[dict[str, Any]]:
     """Read recent non-archived, non-subagent Codex threads from state_5.sqlite (read-only)."""
     override = str(config.get("codex_state_dir") or "").strip()
@@ -1506,6 +1567,7 @@ def list_recent_codex_threads(config: dict[str, Any], limit: int = 6) -> list[di
             f"{col_expr('approval_mode')}, {col_expr('sandbox_policy')} "
             f"FROM threads {where_sql} ORDER BY updated_at DESC LIMIT ?"
         )
+        pinned_set = set(get_codex_pinned_thread_ids(codex_dir))
         rows = con.execute(sql, (max(1, int(limit)),)).fetchall()
         results: list[dict[str, Any]] = []
         for tid, name, title, first_msg, updated_at, cwd, app_mode, sb_policy in rows:
@@ -1527,6 +1589,7 @@ def list_recent_codex_threads(config: dict[str, Any], limit: int = 6) -> list[di
                     "approval_mode": str(app_mode or ""),
                     "sandbox_policy": str(sb_policy or ""),
                     "is_locked": is_thread_writer_locked(codex_dir, tid_s),
+                    "is_pinned": tid_s in pinned_set,
                     "raw_title": str(title or ""),
                     "raw_name": str(name or ""),
                 }
@@ -1577,6 +1640,13 @@ def resolve_target_codex_thread(config: dict[str, Any]) -> dict[str, Any] | None
             scored.sort(key=lambda item: item[0], reverse=True)
             return scored[0][1]
         return None
+
+    pinned_ids = get_codex_pinned_thread_ids(codex_dir)
+    if pinned_ids:
+        for pid in pinned_ids:
+            for th in threads:
+                if th["id"] == pid:
+                    return th
 
     locked_ids = get_actively_locked_thread_ids(codex_dir)
     if locked_ids:
@@ -1975,12 +2045,47 @@ def run_preflight_check(config: dict[str, Any]) -> list[dict[str, str]]:
     else:
         checks.append({"name": "3. Prompt tiếp tục", "level": "ok", "detail": f"{len(prompt)} ký tự."})
 
-    # 4. Target chat pinned
+    # 4. Target chat pinned (Watcher config OR Codex Desktop "Đã ghim")
     tchat = str(config.get("target_chat_name") or "").strip()
-    if tchat:
-        checks.append({"name": "4. Đoạn chat mục tiêu", "level": "ok", "detail": f"Đã ghim: '{tchat}'."})
+    ttid = str(config.get("target_thread_id") or "").strip()
+    if tchat or ttid:
+        checks.append({
+            "name": "4. Đoạn chat mục tiêu",
+            "level": "ok",
+            "detail": f"Đã ghim trong Watcher: '{tchat or ttid[:8]}'.",
+        })
+    elif app_name.lower() == "codex":
+        override = str(config.get("codex_state_dir") or "").strip()
+        codex_dir = Path(override) if override else (Path.home() / ".codex")
+        pinned_ids = get_codex_pinned_thread_ids(codex_dir)
+        pinned_thread = None
+        if pinned_ids:
+            all_threads = list_recent_codex_threads(config, limit=30)
+            for pid in pinned_ids:
+                for th in all_threads:
+                    if th["id"] == pid:
+                        pinned_thread = th
+                        break
+                if pinned_thread is not None:
+                    break
+        if pinned_thread is not None:
+            checks.append({
+                "name": "4. Đoạn chat mục tiêu",
+                "level": "ok",
+                "detail": f"Đã nhận đoạn chat 'Đã ghim' từ Codex: '{pinned_thread['label']}'.",
+            })
+        else:
+            checks.append({
+                "name": "4. Đoạn chat mục tiêu",
+                "level": "warn",
+                "detail": "Chưa ghim (hãy ghim trong Codex Desktop hoặc chọn ở tab Prompt).",
+            })
     else:
-        checks.append({"name": "4. Đoạn chat mục tiêu", "level": "warn", "detail": "Chưa ghim (sẽ gửi vào đoạn chat đang mở)."})
+        checks.append({
+            "name": "4. Đoạn chat mục tiêu",
+            "level": "warn",
+            "detail": "Chưa ghim (sẽ gửi vào đoạn chat đang mở).",
+        })
 
     # 5. Internet
     net_ok = check_internet_connection(timeout=2.5)

@@ -1555,11 +1555,15 @@ class CodexWatcherApp(ctk.CTk):
         for th in threads:
             lbl = th["label"]
             tid = str(th.get("id") or "")
-            lock_tag = "[Mở] " if th.get("is_locked") else ""
-            short = lbl if len(lbl) <= 30 else (lbl[:27] + "...")
+            tags = ""
+            if th.get("is_pinned"):
+                tags += "[Ghim] "
+            if th.get("is_locked"):
+                tags += "[Mở] "
+            short = lbl if len(lbl) <= 27 else (lbl[:24] + "...")
             ctk.CTkButton(
                 self.recent_threads_frame,
-                text=f"{lock_tag}{short}  ({th['updated_str']})",
+                text=f"{tags}{short}  ({th['updated_str']})",
                 height=26,
                 corner_radius=9,
                 fg_color=IOS_INSET,
@@ -1580,6 +1584,23 @@ class CodexWatcherApp(ctk.CTk):
         win.configure(fg_color=IOS_BG)
         win.geometry("420x540")
         win.transient(self)
+
+        def _apply_dark_chrome() -> None:
+            if not win.winfo_exists():
+                return
+            try:
+                if ICON_ICO_PATH.exists():
+                    win.iconbitmap(str(ICON_ICO_PATH))
+            except Exception:
+                pass
+            try:
+                hwnd = ctypes.windll.user32.GetParent(win.winfo_id()) or win.winfo_id()
+                val = ctypes.c_int(1)
+                ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(val), ctypes.sizeof(val))
+            except Exception:
+                pass
+
+        win.after(220, _apply_dark_chrome)
 
         hdr = ctk.CTkFrame(win, fg_color="transparent")
         hdr.pack(fill="x", padx=16, pady=(14, 6))
@@ -1605,9 +1626,12 @@ class CodexWatcherApp(ctk.CTk):
                 card.pack(fill="x", pady=4, padx=2)
                 row = ctk.CTkFrame(card, fg_color="transparent")
                 row.pack(fill="x", padx=10, pady=8)
+                badge = ctk.CTkFrame(row, width=28, height=28, corner_radius=14, fg_color=bg)
+                badge.pack(side="left", padx=(0, 10))
+                badge.pack_propagate(False)
                 ctk.CTkLabel(
-                    row, text=sym, width=24, height=24, corner_radius=12, fg_color=bg, text_color=col, font=self._font(12, "bold")
-                ).pack(side="left", padx=(0, 10))
+                    badge, text=sym, fg_color="transparent", text_color=col, font=self._font(13, "bold")
+                ).pack(expand=True)
                 txt_col = ctk.CTkFrame(row, fg_color="transparent")
                 txt_col.pack(side="left", fill="x", expand=True)
                 ctk.CTkLabel(txt_col, text=item.get("name", ""), font=self._font(12, "bold"), text_color=IOS_TEXT, anchor="w").pack(fill="x")
