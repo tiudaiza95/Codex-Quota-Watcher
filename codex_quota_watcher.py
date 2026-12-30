@@ -215,6 +215,65 @@ DEFAULT_CONFIG: dict[str, Any] = {
 }
 
 
+OVERNIGHT_PRESETS: dict[str, dict[str, Any]] = {
+    "Ban ngày": {
+        "send_method": "auto",
+        "prevent_sleep": True,
+        "allow_display_off_while_waiting": False,
+        "keep_display_on": True,
+        "force_display_off_in_countdown": False,
+        "eco_power_plan_in_countdown": False,
+        "s3_sleep_wake_in_countdown": False,
+        "close_codex_desktop_for_cli": False,
+        "timeout_power_action": "none",
+    },
+    "Treo đêm": {
+        "send_method": "auto",
+        "prevent_sleep": True,
+        "allow_display_off_while_waiting": True,
+        "keep_display_on": False,
+        "force_display_off_in_countdown": True,
+        "eco_power_plan_in_countdown": True,
+        "s3_sleep_wake_in_countdown": False,
+        "close_codex_desktop_for_cli": False,
+        "timeout_power_action": "sleep",
+    },
+    "Ngủ sâu S3": {
+        "send_method": "cli_only",
+        "prevent_sleep": True,
+        "allow_display_off_while_waiting": True,
+        "keep_display_on": False,
+        "force_display_off_in_countdown": True,
+        "eco_power_plan_in_countdown": True,
+        "s3_sleep_wake_in_countdown": True,
+        "close_codex_desktop_for_cli": True,
+        "timeout_power_action": "shutdown",
+    },
+}
+
+
+def apply_preset_to_config(config: dict[str, Any], preset_name: str) -> dict[str, Any]:
+    """Return a copy of config with the named overnight preset applied (preserving prompt/chat)."""
+    preset = OVERNIGHT_PRESETS.get(preset_name)
+    out = dict(config)
+    if preset:
+        out.update(preset)
+    return out
+
+
+def detect_active_preset(config: dict[str, Any]) -> str:
+    """Return matching preset name ('Ban ngày' | 'Treo đêm' | 'Ngủ sâu S3') or 'Tùy chỉnh'."""
+    for name, vals in OVERNIGHT_PRESETS.items():
+        if all(
+            (str(config.get(k)).strip().lower() == str(v).strip().lower())
+            if isinstance(v, str)
+            else (bool(config.get(k, v)) is bool(v))
+            for k, v in vals.items()
+        ):
+            return name
+    return "Tùy chỉnh"
+
+
 def get_configured_mode(config: dict[str, Any], forced: str | None = None) -> str:
     """Resolve active mode from CLI override or config.json ('mode' / 'backend')."""
     return str(forced or config.get("mode") or config.get("backend") or "ocr").lower()
@@ -1707,6 +1766,12 @@ def start_codex_cli_resume(
         rc = proc.wait()
         t_out.join(timeout=2.0)
         t_err.join(timeout=2.0)
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
         with state_lock:
             state["finished"] = True
             lmsg = str(state["last_message"] or "")
@@ -4971,6 +5036,12 @@ class WatcherEngine:
                                     self.power_plan.restore_original_plan()
                                     eco_entered = False
                                     self._apply_keep_awake(force_display_on=False)
+                                    if ok_s3 and cur_cfg.get("check_internet_before_send", True):
+                                        net_deadline = time.monotonic() + 20.0
+                                        while time.monotonic() < net_deadline and not self._stop_event.is_set():
+                                            if check_internet_connection(timeout=1.8):
+                                                break
+                                            self._sleep_interruptible(2.0, break_on_pause=False)
                                     continue
 
                             if (

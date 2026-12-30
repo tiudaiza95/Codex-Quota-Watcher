@@ -1644,6 +1644,75 @@ class RapidOCREndToEndTests(unittest.TestCase):
             finally:
                 app.quit_app()
 
+    def test_overnight_presets_apply_and_detect(self) -> None:
+        base = dict(cw.DEFAULT_CONFIG)
+        for preset_name in ("Ban ngày", "Treo đêm", "Ngủ sâu S3"):
+            with self.subTest(preset=preset_name):
+                updated = cw.apply_preset_to_config(base, preset_name)
+                self.assertEqual(cw.detect_active_preset(updated), preset_name)
+                self.assertEqual(updated["resume_prompt"], base["resume_prompt"])
+
+        custom = cw.apply_preset_to_config(base, "Treo đêm")
+        custom["eco_power_plan_in_countdown"] = False
+        self.assertEqual(cw.detect_active_preset(custom), "Tùy chỉnh")
+
+    def test_gui_preset_one_tap_and_advanced_accordion(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.json"
+            cfg = dict(cw.DEFAULT_CONFIG)
+            cfg["history_file"] = str(Path(tmp) / "history.json")
+            cfg["log_file"] = ""
+            cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            app = cgui.CodexWatcherApp(
+                config_path=cfg_path,
+                start_engine=False,
+                start_tray=False,
+                smoke_test=True,
+            )
+            try:
+                app._apply_preset("Treo đêm")
+                s1 = json.loads(cfg_path.read_text(encoding="utf-8"))
+                self.assertTrue(s1["allow_display_off_while_waiting"])
+                self.assertTrue(s1["force_display_off_in_countdown"])
+                self.assertTrue(s1["eco_power_plan_in_countdown"])
+                self.assertFalse(s1["s3_sleep_wake_in_countdown"])
+                self.assertEqual(s1["timeout_power_action"], "sleep")
+                self.assertEqual(app.home_preset_seg.get(), "Treo đêm")
+                self.assertEqual(app.settings_preset_seg.get(), "Treo đêm")
+
+                app._apply_preset("Ngủ sâu S3")
+                s2 = json.loads(cfg_path.read_text(encoding="utf-8"))
+                self.assertEqual(s2["send_method"], "cli_only")
+                self.assertTrue(s2["s3_sleep_wake_in_countdown"])
+                self.assertTrue(s2["close_codex_desktop_for_cli"])
+                self.assertEqual(s2["timeout_power_action"], "shutdown")
+
+                self.assertFalse(app._adv_expanded)
+                app._toggle_advanced_settings()
+                self.assertTrue(app._adv_expanded)
+                app._toggle_advanced_settings()
+                self.assertFalse(app._adv_expanded)
+            finally:
+                app.quit_app()
+
+    def test_single_instance_mutex_detects_duplicate(self) -> None:
+        import ctypes
+        import uuid
+
+        mname = f"Local\\CQW_Test_{uuid.uuid4().hex}"
+        h1 = cgui.acquire_single_instance_mutex(name=mname, focus_existing=False)
+        self.assertIsNotNone(h1)
+        try:
+            h2 = cgui.acquire_single_instance_mutex(name=mname, focus_existing=False)
+            self.assertIsNone(h2)
+        finally:
+            ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(h1))
+
+        h3 = cgui.acquire_single_instance_mutex(name=mname, focus_existing=False)
+        self.assertIsNotNone(h3)
+        ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(h3))
+
 
 if __name__ == "__main__":
     unittest.main()
