@@ -2062,11 +2062,50 @@ def run_preflight_check(config: dict[str, Any]) -> list[dict[str, str]]:
     tchat = str(config.get("target_chat_name") or "").strip()
     ttid = str(config.get("target_thread_id") or "").strip()
     if tchat or ttid:
-        checks.append({
-            "name": "4. Đoạn chat mục tiêu",
-            "level": "ok",
-            "detail": f"Đã ghim trong Watcher: '{tchat or ttid[:8]}'.",
-        })
+        if app_name.lower() == "codex":
+            matched_thread = resolve_target_codex_thread(config)
+            if matched_thread is not None:
+                checks.append({
+                    "name": "4. Đoạn chat mục tiêu",
+                    "level": "ok",
+                    "detail": f"Đã ghim trong Watcher: '{tchat or matched_thread['label']}' (Thread {matched_thread['id'][:8]}).",
+                })
+            else:
+                override = str(config.get("codex_state_dir") or "").strip()
+                codex_dir = Path(override) if override else (Path.home() / ".codex")
+                pinned_ids = get_codex_pinned_thread_ids(codex_dir)
+                live_pin = None
+                if pinned_ids:
+                    all_threads = list_recent_codex_threads(config, limit=30)
+                    for pid in pinned_ids:
+                        for th in all_threads:
+                            if th["id"] == pid:
+                                live_pin = th
+                                break
+                        if live_pin is not None:
+                            break
+                if live_pin is not None:
+                    detail = (
+                        f"Ghim cũ '{tchat or ttid[:8]}' không còn trong Codex "
+                        f"(Codex đang ghim: '{live_pin['label']}'). Hãy gỡ ghim cũ để tự theo Codex."
+                    )
+                else:
+                    detail = (
+                        f"Ghim cũ '{tchat or ttid[:8]}' không còn tồn tại trong Codex. "
+                        "Hãy gỡ ghim cũ ở tab Prompt để tự theo đoạn chat đang mở."
+                    )
+                checks.append({
+                    "name": "4. Đoạn chat mục tiêu",
+                    "level": "fail",
+                    "detail": detail,
+                    "action": "clear_stale_pin",
+                })
+        else:
+            checks.append({
+                "name": "4. Đoạn chat mục tiêu",
+                "level": "ok",
+                "detail": f"Đã ghim trong Watcher: '{tchat or ttid[:8]}'.",
+            })
     elif app_name.lower() == "codex":
         override = str(config.get("codex_state_dir") or "").strip()
         codex_dir = Path(override) if override else (Path.home() / ".codex")
@@ -2161,10 +2200,17 @@ def run_preflight_check(config: dict[str, Any]) -> list[dict[str, str]]:
                 "detail": "Không tìm thấy codex.exe -> sẽ dùng dự phòng GUI.",
             })
         elif not thread:
+            if tchat or ttid:
+                detail = (
+                    "Đoạn chat ghim cũ trong Watcher không còn trong Codex "
+                    "-> không khớp được thread CLI (hãy gỡ ghim cũ ở mục 4)."
+                )
+            else:
+                detail = "Thấy codex.exe nhưng chưa khớp thread mục tiêu."
             checks.append({
                 "name": "8. Gửi trực tiếp CLI",
                 "level": "warn",
-                "detail": "Thấy codex.exe nhưng chưa khớp thread mục tiêu.",
+                "detail": detail,
             })
         else:
             lock_note = "đang mở trên Desktop" if thread.get("is_locked") else "đã nhả khóa (chạy Zero-UI ngay!)"

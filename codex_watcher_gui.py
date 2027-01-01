@@ -1739,6 +1739,11 @@ class CodexWatcherApp(ctk.CTk):
                 ctk.CTkLabel(
                     txt_col, text=item.get("detail", ""), font=self._font(11), text_color=IOS_SUB, anchor="w", wraplength=310, justify="left"
                 ).pack(fill="x")
+            has_stale = any(r.get("action") == "clear_stale_pin" for r in results)
+            if has_stale:
+                fix_bar.pack(fill="x", padx=16, pady=(0, 8), before=btn_bar)
+            else:
+                fix_bar.pack_forget()
 
         pf_queue: queue.Queue[list[dict[str, str]]] = queue.Queue()
 
@@ -1765,6 +1770,24 @@ class CodexWatcherApp(ctk.CTk):
 
             threading.Thread(target=_bg, daemon=True).start()
             win.after(80, _poll_result)
+
+        def _clear_stale_pin_and_recheck() -> None:
+            self._pick_target_chat("", "")
+            fix_bar.pack_forget()
+            _run_async()
+
+        fix_bar = ctk.CTkFrame(win, fg_color="transparent")
+        ctk.CTkButton(
+            fix_bar,
+            text="Gỡ ghim cũ → Theo đoạn chat đang ghim trong Codex",
+            height=34,
+            corner_radius=17,
+            fg_color=IOS_AMBER,
+            hover_color=IOS_AMBER_HOVER,
+            text_color="#000000",
+            font=self._font(11, "bold"),
+            command=_clear_stale_pin_and_recheck,
+        ).pack(fill="x")
 
         btn_bar = ctk.CTkFrame(win, fg_color="transparent")
         btn_bar.pack(fill="x", padx=16, pady=(0, 12))
@@ -1906,12 +1929,35 @@ class CodexWatcherApp(ctk.CTk):
             mode_short = "OCR"
 
         if hasattr(self, "target_thread_lbl"):
-            if tid:
-                self.target_thread_lbl.configure(text=f"Thread ID: {tid}")
+            if app.lower() == "codex" and (tid or chat):
+                try:
+                    matched = cw.resolve_target_codex_thread(self.config_data)
+                except Exception:
+                    matched = None
+                if matched is None:
+                    self.target_thread_lbl.configure(
+                        text="⚠ Ghim cũ không còn trong Codex — bấm × để tự theo Codex",
+                        text_color=IOS_AMBER,
+                    )
+                elif tid:
+                    self.target_thread_lbl.configure(text=f"Thread ID: {tid}", text_color=IOS_CYAN)
+                else:
+                    self.target_thread_lbl.configure(
+                        text=f"Thread ID: {matched['id'][:8]} (khớp theo tên)",
+                        text_color=IOS_CYAN,
+                    )
+            elif tid:
+                self.target_thread_lbl.configure(text=f"Thread ID: {tid}", text_color=IOS_CYAN)
             elif chat:
-                self.target_thread_lbl.configure(text="Thread ID: Tự khớp theo tên đoạn chat đã ghim")
+                self.target_thread_lbl.configure(
+                    text="Thread ID: Tự khớp theo tên đoạn chat đã ghim",
+                    text_color=IOS_CYAN,
+                )
             else:
-                self.target_thread_lbl.configure(text="Thread ID: Tự động chọn theo đoạn chat mở / gần nhất")
+                self.target_thread_lbl.configure(
+                    text="Thread ID: Tự động theo đoạn chat đang ghim / mở",
+                    text_color=IOS_CYAN,
+                )
 
         if chat:
             short_chat = chat if len(chat) <= 18 else (chat[:15] + "...")

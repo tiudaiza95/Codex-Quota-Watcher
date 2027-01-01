@@ -1597,6 +1597,76 @@ class RapidOCREndToEndTests(unittest.TestCase):
                 th_new = cw.resolve_target_codex_thread(base)
             self.assertEqual(th_new["id"], "uuid-1")
 
+    def test_preflight_detects_stale_deleted_watcher_pin_and_recovers_to_codex_pin(self) -> None:
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            codex_dir = Path(tmp) / ".codex"
+            codex_dir.mkdir(parents=True)
+            db = codex_dir / "state_5.sqlite"
+            con = sqlite3.connect(str(db))
+            con.execute(
+                "CREATE TABLE threads (id TEXT, name TEXT, title TEXT, first_user_message TEXT, "
+                "source TEXT, archived INTEGER, updated_at INTEGER, cwd TEXT, approval_mode TEXT, sandbox_policy TEXT)"
+            )
+            con.execute(
+                "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "uuid-live-1234",
+                    "THƯ MỤC DỰ ÁN: TVU_LuyenThi",
+                    "",
+                    "",
+                    "vscode",
+                    0,
+                    1798824809,
+                    r"C:\app",
+                    "never",
+                    '{"type":"disabled"}',
+                ),
+            )
+            con.commit()
+            con.close()
+
+            gs = codex_dir / ".codex-global-state.sqlite"
+            con2 = sqlite3.connect(str(gs))
+            con2.execute("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT)")
+            con2.execute(
+                "INSERT INTO settings VALUES (?, ?)",
+                ("pinned-thread-ids", json.dumps(["uuid-live-1234"])),
+            )
+            con2.commit()
+            con2.close()
+
+            cfg = dict(
+                cw.DEFAULT_CONFIG,
+                codex_state_dir=str(codex_dir),
+                target_thread_id="uuid-deleted",
+                target_chat_name="Đoạn chat cũ đã xóa",
+            )
+            with mock.patch("codex_quota_watcher.check_internet_connection", return_value=True), \
+                 mock.patch("codex_quota_watcher.discover_codex_cli_executable", return_value="codex.exe"):
+                checks_stale = cw.run_preflight_check(cfg)
+
+            c4 = next(c for c in checks_stale if c["name"].startswith("4."))
+            c8 = next(c for c in checks_stale if c["name"].startswith("8."))
+            self.assertEqual(c4["level"], "fail")
+            self.assertEqual(c4.get("action"), "clear_stale_pin")
+            self.assertIn("THƯ MỤC DỰ ÁN: TVU_LuyenThi", c4["detail"])
+            self.assertEqual(c8["level"], "warn")
+            self.assertIn("ghim cũ", c8["detail"])
+
+            cfg_clean = dict(cfg, target_thread_id="", target_chat_name="")
+            with mock.patch("codex_quota_watcher.check_internet_connection", return_value=True), \
+                 mock.patch("codex_quota_watcher.discover_codex_cli_executable", return_value="codex.exe"):
+                checks_ok = cw.run_preflight_check(cfg_clean)
+
+            c4_ok = next(c for c in checks_ok if c["name"].startswith("4."))
+            c8_ok = next(c for c in checks_ok if c["name"].startswith("8."))
+            self.assertEqual(c4_ok["level"], "ok")
+            self.assertIn("THƯ MỤC DỰ ÁN: TVU_LuyenThi", c4_ok["detail"])
+            self.assertEqual(c8_ok["level"], "ok")
+            self.assertIn("uuid-liv", c8_ok["detail"])
+
     def test_build_codex_cli_command_and_real_subprocess_streaming(self) -> None:
         th_full = {"id": "tid-full", "approval_mode": "never", "sandbox_policy": '{"type":"disabled"}', "cwd": ""}
         th_safe = {"id": "tid-safe", "approval_mode": "on-request", "sandbox_policy": '{"type":"workspace-write"}', "cwd": ""}
@@ -1723,7 +1793,11 @@ class RapidOCREndToEndTests(unittest.TestCase):
                 app.send_method_seg.set("Chỉ CLI")
                 app.close_desktop_for_cli_var.set(True)
                 app.cli_full_access_var.set(False)
-                app._pick_target_chat("TVU Quiz", "uuid-1234-5678")
+                with mock.patch(
+                    "codex_quota_watcher.resolve_target_codex_thread",
+                    return_value={"id": "uuid-1234-5678", "label": "TVU Quiz"},
+                ):
+                    app._pick_target_chat("TVU Quiz", "uuid-1234-5678")
 
                 saved = json.loads(cfg_path.read_text(encoding="utf-8"))
                 self.assertEqual(saved["send_method"], "cli_only")
